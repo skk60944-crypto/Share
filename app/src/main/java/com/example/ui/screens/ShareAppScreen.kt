@@ -127,22 +127,6 @@ fun ShareAppScreen(
         }
     }
 
-    val btConnectPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            val apk = extractedApk ?: return@rememberLauncherForActivityResult
-            val result = ShareAppHelper.shareFileViaBluetooth(context, apk)
-            if (result == ShareLaunchResult.NEEDS_BLUETOOTH_ENABLE) {
-                pendingBluetoothAfterEnable = true
-                enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-            }
-        } else {
-            // Even without BLUETOOTH_CONNECT, ACTION_SEND chooser still works
-            extractedApk?.let { ShareAppHelper.shareFileViaBluetooth(context, it) }
-        }
-    }
-
     val hotspotPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -156,18 +140,15 @@ fun ShareAppScreen(
                 Toast.makeText(context, "Could not extract FlashShare.apk", Toast.LENGTH_SHORT).show()
                 return@launch
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                btConnectPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-                return@launch
-            }
             val result = ShareAppHelper.shareFileViaBluetooth(context, apk)
             when (result) {
                 ShareLaunchResult.NEEDS_BLUETOOTH_ENABLE -> {
                     pendingBluetoothAfterEnable = true
-                    enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                    try {
+                        enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                    } catch (_: Exception) {
+                        statusNotice = "Turn on Bluetooth in Settings, then tap BLUETOOTH again."
+                    }
                 }
                 ShareLaunchResult.LAUNCHED_DIRECT -> {
                     statusNotice = "Select a nearby Bluetooth device to send FlashShare.apk"
@@ -184,16 +165,18 @@ fun ShareAppScreen(
 
     fun triggerHotspotShare() {
         val permsToRequest = buildList {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                }
+            } else {
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
             }
         }
         if (permsToRequest.isNotEmpty()) {

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,9 +30,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.InstallMobile
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
@@ -45,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +67,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.EmeraldContainerDark
@@ -77,33 +83,36 @@ fun OnboardingScreen(
     onFinished: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showPermissionModal by remember { mutableStateOf(false) }
 
-    val runtimePermissions = remember {
-        buildList {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            add(Manifest.permission.CAMERA)
-            add(Manifest.permission.READ_CONTACTS)
-            add(Manifest.permission.READ_CALL_LOG)
-            add(Manifest.permission.READ_SMS)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.NEARBY_WIFI_DEVICES)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-                add(Manifest.permission.READ_MEDIA_IMAGES)
-                add(Manifest.permission.READ_MEDIA_VIDEO)
-                add(Manifest.permission.READ_MEDIA_AUDIO)
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-        }.toTypedArray()
+    fun checkStorageGranted(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
     }
 
-    val permissionsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
+    var isStorageGranted by remember { mutableStateOf(checkStorageGranted()) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isStorageGranted = checkStorageGranted()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Just-in-Time: request ONLY storage permission on onboarding (Android 12 and below).
+    // Wi-Fi/Location, Camera, Notifications, and Install Unknown Apps are requested strictly on demand.
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
     ) {
+        isStorageGranted = checkStorageGranted()
         showPermissionModal = false
         onFinished()
     }
@@ -132,7 +141,6 @@ fun OnboardingScreen(
         ) {
             Spacer(Modifier.height(12.dp))
 
-            // Offline badge pill
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = EmeraldContainerDark,
@@ -160,7 +168,6 @@ fun OnboardingScreen(
 
             Spacer(Modifier.height(22.dp))
 
-            // Hero Artwork Card
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF141C18)),
@@ -210,7 +217,6 @@ fun OnboardingScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // Highlights row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -228,7 +234,7 @@ fun OnboardingScreen(
                 FeatureChipCard(
                     modifier = Modifier.weight(1f),
                     title = "Phone Copy",
-                    subtitle = "Full Migrate"
+                    subtitle = "Apps & Media"
                 )
             }
 
@@ -255,7 +261,7 @@ fun OnboardingScreen(
             Spacer(Modifier.height(10.dp))
 
             Text(
-                text = "Zero ads • Zero analytics • 100% local LAN",
+                text = "Zero ads • Zero analytics • Minimal on-demand permissions",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -264,13 +270,25 @@ fun OnboardingScreen(
 
     if (showPermissionModal) {
         PermissionDisclosureDialog(
-            isAllFilesGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Environment.isExternalStorageManager()
-            } else {
-                true
-            },
+            isStorageGranted = isStorageGranted,
             onOpenAllFilesSettings = { FileOpenUtils.openAllFilesPermissionSettings(context) },
-            onGrantPermissions = { permissionsLauncher.launch(runtimePermissions) },
+            onGrantStorageAndContinue = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    if (!isStorageGranted) {
+                        FileOpenUtils.openAllFilesPermissionSettings(context)
+                    } else {
+                        showPermissionModal = false
+                        onFinished()
+                    }
+                } else {
+                    if (!isStorageGranted) {
+                        legacyStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    } else {
+                        showPermissionModal = false
+                        onFinished()
+                    }
+                }
+            },
             onSkip = {
                 showPermissionModal = false
                 onFinished()
@@ -316,9 +334,9 @@ private fun FeatureChipCard(
 
 @Composable
 private fun PermissionDisclosureDialog(
-    isAllFilesGranted: Boolean,
+    isStorageGranted: Boolean,
     onOpenAllFilesSettings: () -> Unit,
-    onGrantPermissions: () -> Unit,
+    onGrantStorageAndContinue: () -> Unit,
     onSkip: () -> Unit
 ) {
     Dialog(
@@ -345,40 +363,45 @@ private fun PermissionDisclosureDialog(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = stringResource(R.string.permissions_disclosure_desc),
+                    text = "FlashShare requests only essential permissions — and asks for Wi-Fi, Camera, Notifications, and APK Install strictly when you use those features.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
 
                 PermissionInfoRow(
-                    icon = Icons.Default.LocationOn,
-                    title = "Location & Nearby Wi-Fi Devices",
-                    desc = "Required by Android OS to create local Wi-Fi Direct & Hotspot channels offline."
-                )
-                PermissionInfoRow(
-                    icon = Icons.Default.CameraAlt,
-                    title = "Camera",
-                    desc = "Scans sender QR codes for 1-tap instant Wi-Fi pairing."
+                    icon = Icons.Default.FolderOpen,
+                    title = "Storage Access",
+                    desc = "Browse your local Photos, Videos, Music, and Documents, and save received files."
                 )
                 PermissionInfoRow(
                     icon = Icons.Default.Apps,
-                    title = "Installed Apps (QUERY_ALL_PACKAGES)",
-                    desc = "Lists Local & System apps so you can share APKs and Split APKs."
+                    title = "Installed Apps",
+                    desc = "Lists Local & System apps so you can share APKs and Split APKs offline."
                 )
                 PermissionInfoRow(
-                    icon = Icons.Default.FolderOpen,
-                    title = "All Files Access (MANAGE_EXTERNAL_STORAGE)",
-                    desc = "Powers the full File Explorer, smart buckets, and saving received files."
+                    icon = Icons.Default.WifiTethering,
+                    title = "Nearby Wi-Fi / Location (On-Demand)",
+                    desc = "Asked only when you tap SEND or RECEIVE to build offline Wi-Fi Direct / Hotspot links."
                 )
                 PermissionInfoRow(
-                    icon = Icons.Default.Contacts,
-                    title = "Contacts, Call Logs & SMS (Phone Copy)",
-                    desc = "Optional offline export (.vcf / .json) when cloning an Old Phone to a New Phone."
+                    icon = Icons.Default.CameraAlt,
+                    title = "Camera (On-Demand)",
+                    desc = "Asked only when you open Scan QR for instant 1-tap device pairing."
+                )
+                PermissionInfoRow(
+                    icon = Icons.Default.Notifications,
+                    title = "Transfer Notifications (On-Demand)",
+                    desc = "Asked only when a transfer starts to display live speed & progress."
+                )
+                PermissionInfoRow(
+                    icon = Icons.Default.InstallMobile,
+                    title = "Install Unknown Apps (On-Demand)",
+                    desc = "Asked only when you tap Install on a received APK."
                 )
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isAllFilesGranted) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isStorageGranted) {
                     Spacer(Modifier.height(10.dp))
                     OutlinedButton(
                         onClick = onOpenAllFilesSettings,
@@ -394,9 +417,9 @@ private fun PermissionDisclosureDialog(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("Allow All Files Access in Settings", color = EmeraldBright)
+                        Text("Allow Storage Access in Settings", color = EmeraldBright)
                     }
-                } else if (isAllFilesGranted) {
+                } else if (isStorageGranted) {
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -407,7 +430,7 @@ private fun PermissionDisclosureDialog(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "All Files Access granted",
+                            text = "Storage Access granted",
                             style = MaterialTheme.typography.labelLarge,
                             color = EmeraldBright
                         )
@@ -417,7 +440,7 @@ private fun PermissionDisclosureDialog(
                 Spacer(Modifier.height(18.dp))
 
                 Button(
-                    onClick = onGrantPermissions,
+                    onClick = onGrantStorageAndContinue,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
@@ -426,7 +449,7 @@ private fun PermissionDisclosureDialog(
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary)
                 ) {
                     Text(
-                        text = stringResource(R.string.grant_all_continue),
+                        text = if (isStorageGranted) "Enter FlashShare" else stringResource(R.string.grant_all_continue),
                         color = Color.White,
                         fontWeight = FontWeight.Bold
                     )
@@ -459,12 +482,12 @@ private fun PermissionInfoRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 7.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.Top
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
+                .size(34.dp)
                 .clip(CircleShape)
                 .background(EmeraldContainerDark),
             contentAlignment = Alignment.Center
@@ -473,7 +496,7 @@ private fun PermissionInfoRow(
                 imageVector = icon,
                 contentDescription = null,
                 tint = EmeraldGlow,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(17.dp)
             )
         }
         Spacer(Modifier.width(12.dp))

@@ -62,11 +62,19 @@ class WiFiDirectManager(private val context: Context) {
         }
     }
 
+    /**
+     * On Android 13+ (API 33+), ACCESS_FINE_LOCATION is capped at maxSdkVersion="32"
+     * and replaced by NEARBY_WIFI_DEVICES (neverForLocation), so this returns true on API 33+.
+     */
     fun hasLocationPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            true
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
     fun hasNearbyWifiPermission(): Boolean {
@@ -86,6 +94,20 @@ class WiFiDirectManager(private val context: Context) {
         return if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model".trim()
     }
 
+    private fun formatBandSsid(rawSsid: String?, prefer5Ghz: Boolean): String {
+        val bandTag = if (prefer5Ghz) "-5G-" else "-2G-"
+        val clean = rawSsid?.trim('"')?.takeIf { it.isNotBlank() }
+        if (clean != null) {
+            if (clean.contains("-5G-", ignoreCase = true) || clean.contains("-2G-", ignoreCase = true)) {
+                return clean
+                    .replace("-5G-", bandTag, ignoreCase = true)
+                    .replace("-2G-", bandTag, ignoreCase = true)
+            }
+            return "$clean$bandTag${(10..99).random()}"
+        }
+        return "FlashShare$bandTag${(1000..9999).random()}"
+    }
+
     /**
      * Starts a LocalOnlyHotspot (preferred for high-speed QR pairing) or falls back to
      * Wi-Fi Direct Group creation / current LAN Wi-Fi address when restricted by OEM/emulator.
@@ -95,26 +117,28 @@ class WiFiDirectManager(private val context: Context) {
         port: Int,
         prefer5Ghz: Boolean
     ): QrConnectionPayload {
+        val effective5Ghz = prefer5Ghz && is5GhzSupported()
+
         // 1. Attempt Android 8+ LocalOnlyHotspot
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (hasLocationPermission() || hasNearbyWifiPermission())) {
-            val hotspotPayload = tryStartLocalOnlyHotspot(port, prefer5Ghz)
+            val hotspotPayload = tryStartLocalOnlyHotspot(port, effective5Ghz)
             if (hotspotPayload != null) return hotspotPayload
         }
 
         // 2. Attempt Wi-Fi Direct Group (WifiP2pManager)
-        val p2pPayload = tryStartWifiP2pGroup(port, prefer5Ghz)
+        val p2pPayload = tryStartWifiP2pGroup(port, effective5Ghz)
         if (p2pPayload != null) return p2pPayload
 
-        // 3. Fallback to active local Wi-Fi LAN IP (works when both phones share a router/hotspot)
+        // 3. Fallback to active local Wi-Fi LAN IP
         val lanIp = getLocalIpv4Address() ?: "192.168.43.1"
         return QrConnectionPayload(
-            ssid = "FlashShare-LAN",
+            ssid = formatBandSsid("FlashShare", prefer5Ghz),
             passphrase = "",
             hostIp = lanIp,
             port = port,
             deviceName = getDeviceName(),
             mode = "LAN",
-            is5Ghz = prefer5Ghz && is5GhzSupported()
+            is5Ghz = prefer5Ghz
         )
     }
 
@@ -133,17 +157,17 @@ class WiFiDirectManager(private val context: Context) {
                 object : WifiManager.LocalOnlyHotspotCallback() {
                     override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
                         hotspotReservation = reservation
-                        var ssid = "FlashShare-${(1000..9999).random()}"
+                        var ssid = formatBandSsid("FlashShare", prefer5Ghz)
                         var pass = ""
                         if (reservation != null) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                 val softAp = reservation.softApConfiguration
-                                ssid = softAp.wifiSsid?.toString()?.trim('"') ?: ssid
+                                ssid = softAp.wifiSsid?.toString()?.trim('"')?.ifBlank { ssid } ?: ssid
                                 pass = softAp.passphrase ?: ""
                             } else {
                                 @Suppress("DEPRECATION")
                                 val cfg = reservation.wifiConfiguration
-                                ssid = cfg?.SSID?.trim('"') ?: ssid
+                                ssid = cfg?.SSID?.trim('"')?.ifBlank { ssid } ?: ssid
                                 pass = cfg?.preSharedKey ?: ""
                             }
                         }
@@ -157,7 +181,7 @@ class WiFiDirectManager(private val context: Context) {
                                     port = port,
                                     deviceName = getDeviceName(),
                                     mode = "HOTSPOT",
-                                    is5Ghz = prefer5Ghz && is5GhzSupported()
+                                    is5Ghz = prefer5Ghz
                                 )
                             )
                         }
@@ -199,13 +223,13 @@ class WiFiDirectManager(private val context: Context) {
                             val ip = getHotspotOrLanIpv4Address("192.168.49.1")
                             cont.resume(
                                 QrConnectionPayload(
-                                    ssid = group.networkName ?: "DIRECT-FlashShare",
+                                    ssid = group.networkName ?: formatBandSsid("DIRECT-FS", prefer5Ghz),
                                     passphrase = group.passphrase ?: "",
                                     hostIp = ip,
                                     port = port,
                                     deviceName = getDeviceName(),
                                     mode = "P2P",
-                                    is5Ghz = prefer5Ghz && is5GhzSupported()
+                                    is5Ghz = prefer5Ghz
                                 )
                             )
                         } else if (cont.isActive) {
@@ -225,9 +249,10 @@ class WiFiDirectManager(private val context: Context) {
                 } else {
                     WifiP2pConfig.GROUP_OWNER_BAND_2GHZ
                 }
+                val bandLabel = if (prefer5Ghz) "5G" else "2G"
                 val suffix = (1000..9999).random()
                 val config = WifiP2pConfig.Builder()
-                    .setNetworkName("DIRECT-FS-$suffix")
+                    .setNetworkName("DIRECT-FS-$bandLabel-$suffix")
                     .setPassphrase("FS${(100000..999999).random()}")
                     .setGroupOperatingBand(band)
                     .build()
@@ -240,10 +265,6 @@ class WiFiDirectManager(private val context: Context) {
         }
     }
 
-    /**
-     * Receiver joins sender's Wi-Fi Hotspot / Wi-Fi Direct network on Android 10+
-     * via WifiNetworkSpecifier and binds the process network for direct TCP streaming.
-     */
     suspend fun connectToSenderNetwork(payload: QrConnectionPayload): Boolean {
         if (payload.mode == "LAN" || payload.ssid.isBlank() || payload.passphrase.isBlank()) {
             return true

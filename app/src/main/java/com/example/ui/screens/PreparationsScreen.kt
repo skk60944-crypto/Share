@@ -70,6 +70,7 @@ import kotlinx.coroutines.delay
 
 @Composable
 fun PreparationsScreen(
+    flowMode: String,
     checklist: HardwareChecklistState,
     queuedCount: Int,
     onRefreshChecklist: () -> Unit,
@@ -78,6 +79,7 @@ fun PreparationsScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val isAndroid13Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     val locationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -87,7 +89,6 @@ fun PreparationsScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { onRefreshChecklist() }
 
-    // Refresh immediately when returning from Wi-Fi / Bluetooth settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -98,7 +99,6 @@ fun PreparationsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Light periodic hardware poll while screen is open
     LaunchedEffect(Unit) {
         while (true) {
             onRefreshChecklist()
@@ -111,7 +111,6 @@ fun PreparationsScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Green Top Bar
         Surface(color = EmeraldPrimary) {
             Row(
                 modifier = Modifier
@@ -132,7 +131,11 @@ fun PreparationsScreen(
                         color = Color.White
                     )
                     Text(
-                        text = if (queuedCount > 0) "$queuedCount item(s) ready to send" else "Direct offline Wi-Fi channel",
+                        text = when {
+                            flowMode == "RECEIVE" -> "Ready to scan & receive offline"
+                            queuedCount > 0 -> "$queuedCount item(s) ready to send"
+                            else -> "Direct offline Wi-Fi channel"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.85f)
                     )
@@ -147,13 +150,12 @@ fun PreparationsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header Illustration Card
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1E1C)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(164.dp)
+                    .height(160.dp)
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.img_preparations_banner_1795368172312),
@@ -163,7 +165,6 @@ fun PreparationsScreen(
                 )
             }
 
-            // 4-Item Interactive Hardware Checklist
             ChecklistItemCard(
                 stepNumber = "1",
                 icon = Icons.Default.Wifi,
@@ -186,39 +187,30 @@ fun PreparationsScreen(
                 onAction = { FileOpenUtils.openBluetoothSettings(context) }
             )
 
-            ChecklistItemCard(
-                stepNumber = "3",
-                icon = Icons.Default.LocationOn,
-                title = stringResource(R.string.prep_location_perm),
-                subtitle = "Required by Android for Wi-Fi Direct & Hotspot SSID",
-                isDone = checklist.locationPermissionGranted,
-                actionLabel = "Grant",
-                testTag = "prep_location_action",
-                onAction = { locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) }
-            )
+            if (!isAndroid13Plus) {
+                ChecklistItemCard(
+                    stepNumber = "3",
+                    icon = Icons.Default.LocationOn,
+                    title = stringResource(R.string.prep_location_perm),
+                    subtitle = "Required on Android 12 & below for offline Wi-Fi Direct discovery",
+                    isDone = checklist.locationPermissionGranted,
+                    actionLabel = "Grant",
+                    testTag = "prep_location_action",
+                    onAction = { locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) }
+                )
+            } else {
+                ChecklistItemCard(
+                    stepNumber = "3",
+                    icon = Icons.Default.WifiTethering,
+                    title = stringResource(R.string.prep_nearby_perm),
+                    subtitle = "Android 13+ local peer discovery (never uses GPS location)",
+                    isDone = checklist.nearbyWifiPermissionGranted,
+                    actionLabel = "Grant",
+                    testTag = "prep_nearby_action",
+                    onAction = { nearbyLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES) }
+                )
+            }
 
-            ChecklistItemCard(
-                stepNumber = "4",
-                icon = Icons.Default.WifiTethering,
-                title = stringResource(R.string.prep_nearby_perm),
-                subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    "Android 13+ local peer discovery & hotspot control"
-                } else {
-                    "Automatically satisfied on this Android version"
-                },
-                isDone = checklist.nearbyWifiPermissionGranted,
-                actionLabel = "Grant",
-                testTag = "prep_nearby_action",
-                onAction = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        nearbyLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
-                    } else {
-                        onRefreshChecklist()
-                    }
-                }
-            )
-
-            // Info Banner
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = EmeraldContainerDark,
@@ -244,7 +236,6 @@ fun PreparationsScreen(
             }
         }
 
-        // Gated NEXT Button
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shadowElevation = 8.dp

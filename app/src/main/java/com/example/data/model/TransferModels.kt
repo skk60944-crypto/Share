@@ -1,6 +1,8 @@
 package com.example.data.model
 
 import android.net.Uri
+import androidx.compose.runtime.Immutable
+import com.example.util.FormatUtils
 
 enum class ItemCategory(val label: String) {
     APP("App"),
@@ -11,7 +13,6 @@ enum class ItemCategory(val label: String) {
     EBOOK("Ebook"),
     APK("APK"),
     ARCHIVE("Archive"),
-    BACKUP("Backup"),
     OTHER("File")
 }
 
@@ -23,11 +24,13 @@ enum class TransferDirection {
 enum class FileTransferStatus {
     QUEUED,
     TRANSFERRING,
+    PAUSED,
     COMPLETED,
     FAILED,
     CANCELLED
 }
 
+@Immutable
 data class TransferItem(
     val id: String,
     val name: String,
@@ -48,6 +51,7 @@ data class TransferItem(
         }
 }
 
+@Immutable
 data class InstalledAppInfo(
     val packageName: String,
     val appName: String,
@@ -55,12 +59,14 @@ data class InstalledAppInfo(
     val sourceApkPath: String,
     val splitApkPaths: List<String>,
     val totalSizeBytes: Long,
-    val isSystemApp: Boolean
+    val isSystemApp: Boolean,
+    val formattedSize: String = FormatUtils.formatSize(totalSizeBytes)
 ) {
     val isSplitApk: Boolean get() = splitApkPaths.isNotEmpty()
+    val selectionId: String get() = "app:$packageName"
 
     fun toTransferItem(): TransferItem = TransferItem(
-        id = "app:$packageName",
+        id = selectionId,
         name = "${appName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}_$versionName" +
             if (isSplitApk) ".apks" else ".apk",
         path = sourceApkPath,
@@ -72,6 +78,7 @@ data class InstalledAppInfo(
     )
 }
 
+@Immutable
 data class MediaItem(
     val id: Long,
     val name: String,
@@ -82,10 +89,15 @@ data class MediaItem(
     val dateAddedSec: Long = 0L,
     val bucketName: String = "Device",
     val mimeType: String = "",
-    val category: ItemCategory
+    val category: ItemCategory,
+    val formattedSize: String = FormatUtils.formatSize(sizeBytes),
+    val formattedDuration: String = if (durationMs > 0L) FormatUtils.formatDuration(durationMs) else "",
+    val dateGroupLabel: String = ""
 ) {
+    val selectionId: String get() = "${category.name}:$id"
+
     fun toTransferItem(): TransferItem = TransferItem(
-        id = "${category.name}:$id",
+        id = selectionId,
         name = name,
         path = path,
         uri = uri,
@@ -95,6 +107,7 @@ data class MediaItem(
     )
 }
 
+@Immutable
 data class FileEntry(
     val name: String,
     val path: String,
@@ -102,10 +115,13 @@ data class FileEntry(
     val sizeBytes: Long,
     val lastModifiedMs: Long,
     val childCount: Int = 0,
-    val category: ItemCategory = ItemCategory.OTHER
+    val category: ItemCategory = ItemCategory.OTHER,
+    val formattedSize: String = if (isDirectory) "" else FormatUtils.formatSize(sizeBytes)
 ) {
+    val selectionId: String get() = "file:$path"
+
     fun toTransferItem(): TransferItem = TransferItem(
-        id = "file:$path",
+        id = selectionId,
         name = name,
         path = path,
         sizeBytes = sizeBytes,
@@ -113,6 +129,7 @@ data class FileEntry(
     )
 }
 
+@Immutable
 data class StorageInfo(
     val totalBytes: Long = 0L,
     val availableBytes: Long = 0L
@@ -130,6 +147,7 @@ enum class SmartBucketType {
     BIG_FILES
 }
 
+@Immutable
 data class SmartBucketSummary(
     val type: SmartBucketType,
     val count: Int,
@@ -137,18 +155,28 @@ data class SmartBucketSummary(
     val files: List<FileEntry>
 )
 
+@Immutable
 data class FileTransferProgress(
     val itemId: String,
     val fileName: String,
     val totalBytes: Long,
     val transferredBytes: Long,
     val status: FileTransferStatus,
+    val direction: TransferDirection = TransferDirection.SENT,
+    val category: ItemCategory = ItemCategory.OTHER,
     val resumedFromBytes: Long = 0L,
-    val savedPath: String? = null
+    val savedPath: String? = null,
+    val packageName: String? = null
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
         else if (status == FileTransferStatus.COMPLETED) 1f else 0f
+
+    val isApk: Boolean
+        get() = category == ItemCategory.APP ||
+            category == ItemCategory.APK ||
+            fileName.endsWith(".apk", ignoreCase = true) ||
+            fileName.endsWith(".apks", ignoreCase = true)
 }
 
 enum class ConnectionPhase {
@@ -156,11 +184,21 @@ enum class ConnectionPhase {
     PREPARING_HOTSPOT,
     WAITING_FOR_RECEIVER,
     CONNECTING_TO_SENDER,
+    CONNECTED,
     TRANSFERRING,
     COMPLETED,
     ERROR
 }
 
+enum class RocketConnectionStep {
+    OPENING_WIFI,
+    CONNECTING_SSID,
+    CONNECTING_DEVICE,
+    SUCCESS,
+    FAILED
+}
+
+@Immutable
 data class QrConnectionPayload(
     val ssid: String,
     val passphrase: String,
@@ -171,6 +209,7 @@ data class QrConnectionPayload(
     val is5Ghz: Boolean = false
 )
 
+@Immutable
 data class TransferSessionState(
     val phase: ConnectionPhase = ConnectionPhase.IDLE,
     val direction: TransferDirection = TransferDirection.SENT,
@@ -181,8 +220,23 @@ data class TransferSessionState(
     val etaSeconds: Long = 0L,
     val statusMessage: String = "",
     val errorMessage: String? = null,
-    val isMinimized: Boolean = false
+    val isMinimized: Boolean = false,
+    val isConnected: Boolean = false,
+    val unreadReceivedCount: Int = 0,
+    val rocketStep: RocketConnectionStep = RocketConnectionStep.OPENING_WIFI
 ) {
+    val sentFiles: List<FileTransferProgress>
+        get() = files.filter { it.direction == TransferDirection.SENT }
+
+    val receivedFiles: List<FileTransferProgress>
+        get() = files.filter { it.direction == TransferDirection.RECEIVED }
+
+    val activeTransferCount: Int
+        get() = files.count { it.status == FileTransferStatus.TRANSFERRING || it.status == FileTransferStatus.QUEUED }
+
+    val hasActiveTransfer: Boolean
+        get() = activeTransferCount > 0 || phase == ConnectionPhase.TRANSFERRING
+
     val totalBytes: Long get() = files.sumOf { it.totalBytes }
     val transferredBytes: Long get() = files.sumOf { it.transferredBytes }
     val overallProgress: Float
@@ -196,6 +250,7 @@ enum class WebPortalMode {
     SHARE_SELF_APK
 }
 
+@Immutable
 data class WebServerState(
     val isRunning: Boolean = false,
     val mode: WebPortalMode = WebPortalMode.PC_DASHBOARD,
@@ -219,16 +274,13 @@ enum class PhoneCopyCategoryType {
     PHOTOS,
     VIDEOS,
     MUSIC,
-    DOCUMENTS,
-    CONTACTS,
-    CALL_LOGS,
-    SMS
+    DOCUMENTS
 }
 
+@Immutable
 data class PhoneCopyCategoryItem(
     val type: PhoneCopyCategoryType,
     val count: Int,
     val totalBytes: Long,
-    val selected: Boolean = true,
-    val permissionGranted: Boolean = true
+    val selected: Boolean = true
 )

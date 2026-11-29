@@ -177,7 +177,7 @@ class FileRepository(
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv" -> ItemCategory.DOCUMENT
             "txt", "epub", "mobi" -> ItemCategory.EBOOK
             "zip", "rar", "7z", "tar", "gz" -> ItemCategory.ARCHIVE
-            "vcf", "json" -> ItemCategory.BACKUP
+            "vcf", "json" -> ItemCategory.DOCUMENT
             else -> ItemCategory.OTHER
         }
     }

@@ -5,7 +5,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FlashShareApp
 import com.example.data.model.ConnectionPhase
+import com.example.data.model.FileTransferProgress
 import com.example.data.model.QrConnectionPayload
+import com.example.data.model.RocketConnectionStep
 import com.example.data.model.TransferItem
 import com.example.data.model.TransferSessionState
 import com.example.data.model.WebPortalMode
@@ -13,6 +15,7 @@ import com.example.data.model.WebServerState
 import com.example.service.TransferForegroundService
 import com.example.transfer.LocalWebServer
 import com.example.transfer.SocketTransferEngine
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,11 +45,16 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val _queuedItems = MutableStateFlow<List<TransferItem>>(emptyList())
     val queuedItems: StateFlow<List<TransferItem>> = _queuedItems.asStateFlow()
 
+    private val _sessionSummaryItems = MutableStateFlow<List<FileTransferProgress>>(emptyList())
+    val sessionSummaryItems: StateFlow<List<FileTransferProgress>> = _sessionSummaryItems.asStateFlow()
+
     private val _shareAppHotspotPayload = MutableStateFlow<QrConnectionPayload?>(null)
     val shareAppHotspotPayload: StateFlow<QrConnectionPayload?> = _shareAppHotspotPayload.asStateFlow()
 
     private val _isStartingShareHotspot = MutableStateFlow(false)
     val isStartingShareHotspot: StateFlow<Boolean> = _isStartingShareHotspot.asStateFlow()
+
+    private var lastReceiverPayload: QrConnectionPayload? = null
 
     init {
         refreshHardwareChecklist()
@@ -69,13 +77,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun startSenderHost(prefer5Ghz: Boolean) {
         viewModelScope.launch {
             val items = _queuedItems.value
+            val prefs = app.preferencesStore.preferencesFlow.first()
+            val outDir = app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
             val deviceName = app.wifiDirectManager.getDeviceName()
-            TransferForegroundService.updateNotification(
-                context = app,
-                title = "FlashShare Hotspot Ready",
-                detail = "Waiting for receiver to scan QR code",
-                progressPct = -1
-            )
 
             val payload = app.wifiDirectManager.startSenderHost(
                 port = SocketTransferEngine.DEFAULT_PORT,
@@ -86,6 +90,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 items = items,
                 deviceName = deviceName,
                 qrPayload = payload,
+                outputDir = outDir,
                 onProgressNotification = { title, detail, pct ->
                     TransferForegroundService.updateNotification(app, title, detail, pct)
                 },
@@ -97,22 +102,37 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun connectAndReceive(payload: QrConnectionPayload) {
+        lastReceiverPayload = payload
         viewModelScope.launch {
             val prefs = app.preferencesStore.preferencesFlow.first()
             val outDir = app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
             val deviceName = app.wifiDirectManager.getDeviceName()
 
-            TransferForegroundService.updateNotification(
-                context = app,
-                title = "Connecting to ${payload.deviceName}",
-                detail = "Joining offline Wi-Fi channel...",
-                progressPct = -1
-            )
+            // Step 1: Opening Wi-Fi...
+            app.socketTransferEngine.prepareReceiverRocketSession(payload)
+            delay(450L)
 
+            // Step 2: Connecting to [SSID]...
+            val ssidLabel = payload.ssid.ifBlank { payload.hostIp }
+            app.socketTransferEngine.updateRocketStep(
+                step = RocketConnectionStep.CONNECTING_SSID,
+                message = "Connecting to $ssidLabel..."
+            )
             val joined = app.wifiDirectManager.connectToSenderNetwork(payload)
             if (!joined) {
-                TransferForegroundService.stopService(app)
+                app.socketTransferEngine.updateRocketStep(
+                    step = RocketConnectionStep.FAILED,
+                    message = "Could not join $ssidLabel. Make sure both phones are nearby."
+                )
+                return@launch
             }
+
+            // Step 3: Connecting to device...
+            app.socketTransferEngine.updateRocketStep(
+                step = RocketConnectionStep.CONNECTING_DEVICE,
+                message = "Connecting to device..."
+            )
+            delay(300L)
 
             app.socketTransferEngine.startReceiverClient(
                 payload = payload,
@@ -129,8 +149,29 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun addMoreFilesToActiveTransfer(items: List<TransferItem>) {
+    fun retryLastReceiverConnection() {
+        val payload = lastReceiverPayload ?: return
+        connectAndReceive(payload)
+    }
+
+    fun sendFilesInConnectedSession(items: List<TransferItem>) {
+        if (items.isEmpty()) return
         app.socketTransferEngine.addMoreFilesToQueue(items)
+        val peer = sessionState.value.peerName.ifBlank { "Peer" }
+        TransferForegroundService.updateNotification(
+            context = app,
+            title = "Sending to $peer",
+            detail = "Queued ${items.size} item(s)...",
+            progressPct = 0
+        )
+    }
+
+    fun togglePauseItem(itemId: String) {
+        app.socketTransferEngine.togglePauseItem(itemId)
+    }
+
+    fun markReceivedSeen() {
+        app.socketTransferEngine.markReceivedSeen()
     }
 
     fun minimizeTransfer() {
@@ -141,7 +182,22 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         app.socketTransferEngine.setMinimized(false)
     }
 
+    fun disconnectAndSummarize(): List<FileTransferProgress> {
+        val received = app.socketTransferEngine.snapshotReceivedFiles()
+        _sessionSummaryItems.value = received
+        _queuedItems.value = emptyList()
+        app.socketTransferEngine.cancelTransfer()
+        app.wifiDirectManager.stopAll()
+        TransferForegroundService.stopService(app)
+        return received
+    }
+
+    fun clearSessionSummary() {
+        _sessionSummaryItems.value = emptyList()
+    }
+
     fun stopTransferSession() {
+        _queuedItems.value = emptyList()
         app.socketTransferEngine.cancelTransfer()
         app.wifiDirectManager.stopAll()
         TransferForegroundService.stopService(app)

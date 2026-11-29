@@ -64,7 +64,11 @@ object QrCodec {
         }
     }
 
-    fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap {
+    fun generateQrBitmap(
+        content: String,
+        sizePx: Int = 512,
+        foregroundColor: Int = Color.BLACK
+    ): Bitmap {
         val hints = mapOf(
             EncodeHintType.CHARACTER_SET to "UTF-8",
             EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
@@ -75,7 +79,7 @@ object QrCodec {
         for (y in 0 until sizePx) {
             val offset = y * sizePx
             for (x in 0 until sizePx) {
-                pixels[offset + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+                pixels[offset + x] = if (matrix[x, y]) foregroundColor else Color.WHITE
             }
         }
         return Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {

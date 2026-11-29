@@ -72,7 +72,7 @@
 
     <string name="phone_copy_old">পুরোনো ফোন</string>
     <string name="phone_copy_new">নতুন ফোন</string>
-    <string name="phone_copy_subtitle">অ্যাপ, মিডিয়া, কন্টাক্ট, কল লগ ও SMS সম্পূর্ণ অফলাইনে স্থানান্তর করুন।</string>
+    <string name="phone_copy_subtitle">অ্যাপ, ছবি, ভিডিও, সংগীত ও ডকুমেন্ট সম্পূর্ণ অফলাইনে স্থানান্তর করুন।</string>
 
     <string name="tools_video_to_mp3">ভিডিও থেকে অডিও এক্সট্রাক্টর</string>
     <string name="extract_audio">অডিও বের করুন</string>

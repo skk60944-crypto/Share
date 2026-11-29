@@ -72,7 +72,7 @@
 
     <string name="phone_copy_old">पुराना फ़ोन</string>
     <string name="phone_copy_new">नया फ़ोन</string>
-    <string name="phone_copy_subtitle">ऐप्स, मीडिया, संपर्क, कॉल लॉग और SMS पूरी तरह ऑफ़लाइन माइग्रेट करें।</string>
+    <string name="phone_copy_subtitle">ऐप्स, फ़ोटो, वीडियो, संगीत और दस्तावेज़ पूरी तरह ऑफ़लाइन माइग्रेट करें।</string>
 
     <string name="tools_video_to_mp3">वीडियो से ऑडियो एक्सट्रैक्टर</string>
     <string name="extract_audio">ऑडियो निकालें</string>

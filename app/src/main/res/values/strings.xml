@@ -79,9 +79,19 @@
     <!-- Phone Copy -->
     <string name="phone_copy_old">Old Phone</string>
     <string name="phone_copy_new">New Phone</string>
-    <string name="phone_copy_subtitle">Migrate Apps, Media, Documents, Contacts, Call Logs &amp; SMS completely offline.</string>
+    <string name="phone_copy_subtitle">Migrate Apps, Photos, Videos, Music &amp; Documents completely offline.</string>
 
     <!-- Tools -->
     <string name="tools_video_to_mp3">Video to Audio Extractor</string>
     <string name="extract_audio">Extract Audio</string>
+
+    <!-- Connected Mode, Transferring & Summary -->
+    <string name="disconnect_title">Disconnect?</string>
+    <string name="disconnect_message">Closing this session will disconnect both devices and show your transfer summary.</string>
+    <string name="disconnect_action">DISCONNECT</string>
+    <string name="transferring_title">Transferring</string>
+    <string name="summary_title">Summary</string>
+    <string name="install_unknown_title">Allow App Installation</string>
+    <string name="install_unknown_message">To install received APKs directly from FlashShare, please allow "Install unknown apps" in Android Settings.</string>
+    <string name="settings_action">SETTINGS</string>
 </resources>

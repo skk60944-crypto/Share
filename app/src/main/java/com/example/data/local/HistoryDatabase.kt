@@ -4,12 +4,17 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@Immutable
 data class TransferHistoryEntity(
     val id: Long = 0L,
     val fileName: String,
@@ -115,10 +120,13 @@ class HistoryDatabase private constructor(context: Context) :
 
 class HistoryRepository(private val db: HistoryDatabase) {
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _allEntries = MutableStateFlow<List<TransferHistoryEntity>>(emptyList())
 
     init {
-        _allEntries.value = runCatching { db.queryAll() }.getOrDefault(emptyList())
+        ioScope.launch {
+            _allEntries.value = runCatching { db.queryAll() }.getOrDefault(emptyList())
+        }
     }
 
     val allHistory: Flow<List<TransferHistoryEntity>> = _allEntries

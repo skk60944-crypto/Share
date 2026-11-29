@@ -21,7 +21,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.example.data.model.ConnectionPhase
 import com.example.data.model.WebPortalMode
 import com.example.ui.screens.ConnectQrScreen
 import com.example.ui.screens.MainDashboardScreen
@@ -29,10 +28,11 @@ import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.PhoneCopyScreen
 import com.example.ui.screens.PreparationsScreen
 import com.example.ui.screens.QrScannerScreen
+import com.example.ui.screens.RocketConnectingScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShareAppScreen
+import com.example.ui.screens.SummaryScreen
 import com.example.ui.screens.ToolsScreen
-import com.example.ui.screens.TransferProgressScreen
 import com.example.ui.screens.WebPortalScreen
 import com.example.ui.theme.FlashShareTheme
 import com.example.util.LocaleHelper
@@ -43,16 +43,18 @@ import com.example.viewmodel.TransferViewModel
 object Routes {
     const val ONBOARDING = "onboarding"
     const val DASHBOARD = "dashboard"
-    const val PREPARATIONS = "preparations"
+    const val PREPARATIONS = "preparations/{mode}"
     const val CONNECT_QR = "connect_qr"
     const val QR_SCANNER = "qr_scanner"
-    const val TRANSFER_PROGRESS = "transfer_progress"
+    const val ROCKET_CONNECTING = "rocket_connecting"
+    const val SUMMARY = "summary"
     const val PHONE_COPY = "phone_copy"
     const val SHARE_APP = "share_app"
     const val WEB_PORTAL = "web_portal/{mode}"
     const val TOOLS = "tools"
     const val SETTINGS = "settings"
 
+    fun preparations(mode: String): String = "preparations/$mode"
     fun webPortal(mode: WebPortalMode): String = "web_portal/${mode.name}"
 }
 
@@ -81,6 +83,7 @@ fun FlashShareRoot() {
     val checklist by transferVm.checklist.collectAsStateWithLifecycle()
     val queuedItems by transferVm.queuedItems.collectAsStateWithLifecycle()
     val transferSession by transferVm.sessionState.collectAsStateWithLifecycle()
+    val summaryItems by transferVm.sessionSummaryItems.collectAsStateWithLifecycle()
     val webServerState by transferVm.webServerState.collectAsStateWithLifecycle()
     val shareHotspotPayload by transferVm.shareAppHotspotPayload.collectAsStateWithLifecycle()
     val isStartingShareHotspot by transferVm.isStartingShareHotspot.collectAsStateWithLifecycle()
@@ -144,20 +147,17 @@ fun FlashShareRoot() {
                         transferSession = transferSession,
                         dashboardViewModel = dashboardVm,
                         onSendClicked = { selected ->
-                            if (transferSession.phase == ConnectionPhase.TRANSFERRING && selected.isNotEmpty()) {
-                                transferVm.addMoreFilesToActiveTransfer(selected)
-                                dashboardVm.clearSelection()
-                                transferVm.restoreTransfer()
-                                navController.navigate(Routes.TRANSFER_PROGRESS)
-                            } else {
-                                transferVm.stageItemsForSend(selected)
-                                transferVm.refreshHardwareChecklist()
-                                navController.navigate(Routes.PREPARATIONS)
-                            }
+                            transferVm.stageItemsForSend(selected)
+                            transferVm.refreshHardwareChecklist()
+                            navController.navigate(Routes.preparations("SEND"))
                         },
                         onReceiveClicked = {
                             transferVm.refreshHardwareChecklist()
-                            navController.navigate(Routes.QR_SCANNER)
+                            if (transferVm.checklist.value.canProceed) {
+                                navController.navigate(Routes.QR_SCANNER)
+                            } else {
+                                navController.navigate(Routes.preparations("RECEIVE"))
+                            }
                         },
                         onOpenWebPortal = { mode ->
                             navController.navigate(Routes.webPortal(mode))
@@ -175,25 +175,48 @@ fun FlashShareRoot() {
                         onOpenSettings = {
                             navController.navigate(Routes.SETTINGS)
                         },
-                        onRestoreTransfer = {
+                        onRestoreSenderQr = {
                             transferVm.restoreTransfer()
-                            if (transferSession.phase == ConnectionPhase.WAITING_FOR_RECEIVER) {
-                                navController.navigate(Routes.CONNECT_QR)
-                            } else {
-                                navController.navigate(Routes.TRANSFER_PROGRESS)
-                            }
+                            navController.navigate(Routes.CONNECT_QR)
+                        },
+                        onStopWaitingSender = {
+                            transferVm.stopTransferSession()
+                        },
+                        onSendInConnectedSession = { items ->
+                            transferVm.sendFilesInConnectedSession(items)
+                        },
+                        onTogglePauseItem = transferVm::togglePauseItem,
+                        onMarkReceivedSeen = transferVm::markReceivedSeen,
+                        onDisconnectToSummary = {
+                            transferVm.disconnectAndSummarize()
+                            dashboardVm.clearSelection()
+                            dashboardVm.refreshAllData()
+                            navController.navigate(Routes.SUMMARY)
                         }
                     )
                 }
 
-                composable(Routes.PREPARATIONS) {
+                composable(
+                    route = Routes.PREPARATIONS,
+                    arguments = listOf(navArgument("mode") { type = NavType.StringType })
+                ) { backStackEntry ->
+                    val mode = backStackEntry.arguments?.getString("mode") ?: "SEND"
                     PreparationsScreen(
+                        flowMode = mode,
                         checklist = checklist,
                         queuedCount = queuedItems.size,
                         onRefreshChecklist = transferVm::refreshHardwareChecklist,
                         onBack = { navController.popBackStack() },
                         onNext = {
-                            navController.navigate(Routes.CONNECT_QR)
+                            if (mode == "RECEIVE") {
+                                navController.navigate(Routes.QR_SCANNER) {
+                                    popUpTo(Routes.PREPARATIONS) { inclusive = true }
+                                }
+                            } else {
+                                navController.navigate(Routes.CONNECT_QR) {
+                                    popUpTo(Routes.PREPARATIONS) { inclusive = true }
+                                }
+                            }
                         }
                     )
                 }
@@ -213,10 +236,9 @@ fun FlashShareRoot() {
                             transferVm.minimizeTransfer()
                             navController.popBackStack(Routes.DASHBOARD, inclusive = false)
                         },
-                        onConnectedNavigateToProgress = {
-                            navController.navigate(Routes.TRANSFER_PROGRESS) {
-                                popUpTo(Routes.CONNECT_QR) { inclusive = true }
-                            }
+                        onConnectedToDashboard = {
+                            dashboardVm.clearSelection()
+                            navController.popBackStack(Routes.DASHBOARD, inclusive = false)
                         }
                     )
                 }
@@ -227,28 +249,32 @@ fun FlashShareRoot() {
                         onBack = { navController.popBackStack() },
                         onQrScanned = { payload ->
                             transferVm.connectAndReceive(payload)
-                            navController.navigate(Routes.TRANSFER_PROGRESS) {
+                            navController.navigate(Routes.ROCKET_CONNECTING) {
                                 popUpTo(Routes.QR_SCANNER) { inclusive = true }
                             }
                         }
                     )
                 }
 
-                composable(Routes.TRANSFER_PROGRESS) {
-                    TransferProgressScreen(
+                composable(Routes.ROCKET_CONNECTING) {
+                    RocketConnectingScreen(
                         sessionState = transferSession,
-                        onAddMoreFiles = {
-                            transferVm.minimizeTransfer()
-                            navController.popBackStack(Routes.DASHBOARD, inclusive = false)
-                        },
-                        onMinimize = {
-                            transferVm.minimizeTransfer()
-                            navController.popBackStack(Routes.DASHBOARD, inclusive = false)
-                        },
-                        onCancelOrFinish = {
+                        onRetry = { transferVm.retryLastReceiverConnection() },
+                        onCancel = {
                             transferVm.stopTransferSession()
-                            dashboardVm.clearSelection()
-                            dashboardVm.refreshAllData()
+                            navController.popBackStack(Routes.DASHBOARD, inclusive = false)
+                        },
+                        onConnectionSuccess = {
+                            navController.popBackStack(Routes.DASHBOARD, inclusive = false)
+                        }
+                    )
+                }
+
+                composable(Routes.SUMMARY) {
+                    SummaryScreen(
+                        receivedItems = summaryItems,
+                        onBackToDashboard = {
+                            transferVm.clearSessionSummary()
                             navController.popBackStack(Routes.DASHBOARD, inclusive = false)
                         }
                     )
@@ -259,16 +285,19 @@ fun FlashShareRoot() {
                         uiState = phoneCopyState,
                         onSelectRole = phoneCopyVm::selectRole,
                         onToggleCategory = phoneCopyVm::toggleCategory,
-                        onRescan = phoneCopyVm::scanDeviceData,
                         onStartOldPhoneMigration = { batch ->
                             transferVm.stageItemsForSend(batch)
                             transferVm.refreshHardwareChecklist()
-                            navController.navigate(Routes.PREPARATIONS)
+                            navController.navigate(Routes.preparations("SEND"))
                         },
                         onPrepareBatch = phoneCopyVm::buildBatchAndProceed,
                         onStartNewPhoneReceiver = {
                             transferVm.refreshHardwareChecklist()
-                            navController.navigate(Routes.QR_SCANNER)
+                            if (transferVm.checklist.value.canProceed) {
+                                navController.navigate(Routes.QR_SCANNER)
+                            } else {
+                                navController.navigate(Routes.preparations("RECEIVE"))
+                            }
                         },
                         onBack = { navController.popBackStack() }
                     )

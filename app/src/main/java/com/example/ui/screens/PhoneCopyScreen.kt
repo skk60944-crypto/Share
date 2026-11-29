@@ -1,8 +1,5 @@
 package com.example.ui.screens
 
-import android.Manifest
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,14 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
@@ -45,7 +38,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -74,18 +66,11 @@ fun PhoneCopyScreen(
     uiState: PhoneCopyUiState,
     onSelectRole: (PhoneCopyRole) -> Unit,
     onToggleCategory: (PhoneCopyCategoryType) -> Unit,
-    onRescan: () -> Unit,
     onStartOldPhoneMigration: (List<TransferItem>) -> Unit,
     onPrepareBatch: ((List<TransferItem>) -> Unit) -> Unit,
     onStartNewPhoneReceiver: () -> Unit,
     onBack: () -> Unit
 ) {
-    val backupPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        onRescan()
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -127,7 +112,7 @@ fun PhoneCopyScreen(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Text(
-                        text = "Full Offline Phone Clone",
+                        text = "Offline Phone Copy",
                         style = MaterialTheme.typography.headlineMedium
                     )
                     Spacer(Modifier.height(6.dp))
@@ -141,7 +126,7 @@ fun PhoneCopyScreen(
                     RoleSelectionCard(
                         icon = Icons.Default.Upload,
                         title = stringResource(R.string.phone_copy_old),
-                        subtitle = "Export Apps, Photos, Videos, Music, Documents, Contacts (.vcf), Call Logs & SMS and send in one batch.",
+                        subtitle = "Migrate Apps, Photos, Videos, Music & Documents in one high-speed offline batch.",
                         testTag = "phone_copy_old_card",
                         onClick = { onSelectRole(PhoneCopyRole.OLD_PHONE) }
                     )
@@ -151,7 +136,7 @@ fun PhoneCopyScreen(
                     RoleSelectionCard(
                         icon = Icons.Default.QrCodeScanner,
                         title = stringResource(R.string.phone_copy_new),
-                        subtitle = "Scan the Old Phone's QR code to receive the complete backup over high-speed offline Wi-Fi.",
+                        subtitle = "Scan the Old Phone's QR code to receive your apps and media over offline Wi-Fi.",
                         testTag = "phone_copy_new_card",
                         onClick = onStartNewPhoneReceiver
                     )
@@ -164,7 +149,7 @@ fun PhoneCopyScreen(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             CircularProgressIndicator(color = EmeraldBright)
                             Spacer(Modifier.height(12.dp))
-                            Text("Scanning apps, media, contacts, call logs & SMS...")
+                            Text("Scanning apps, photos, videos, music & documents...")
                         }
                     }
                 } else {
@@ -173,25 +158,6 @@ fun PhoneCopyScreen(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        item {
-                            val needsExtraPerms = uiState.categories.any { !it.permissionGranted }
-                            if (needsExtraPerms) {
-                                OutlinedButton(
-                                    onClick = {
-                                        backupPermLauncher.launch(
-                                            arrayOf(
-                                                Manifest.permission.READ_CONTACTS,
-                                                Manifest.permission.READ_CALL_LOG,
-                                                Manifest.permission.READ_SMS
-                                            )
-                                        )
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("Grant Contacts, Call Logs & SMS Access", color = EmeraldBright)
-                                }
-                            }
-                        }
                         items(uiState.categories, key = { it.type.name }) { cat ->
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -214,11 +180,7 @@ fun PhoneCopyScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(categoryName(cat.type), style = MaterialTheme.typography.titleMedium)
                                         Text(
-                                            text = if (!cat.permissionGranted) {
-                                                "Permission required to export"
-                                            } else {
-                                                "${cat.count} items • ${FormatUtils.formatSize(cat.totalBytes)}"
-                                            },
+                                            text = "${cat.count} items • ${FormatUtils.formatSize(cat.totalBytes)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -263,7 +225,7 @@ fun PhoneCopyScreen(
                                         modifier = Modifier.size(20.dp)
                                     )
                                     Spacer(Modifier.width(10.dp))
-                                    Text("Exporting VCF & Backups...")
+                                    Text("Preparing Batch...")
                                 } else {
                                     Text("Start Batch Migration", color = Color.White, fontWeight = FontWeight.Bold)
                                 }
@@ -330,9 +292,6 @@ private fun categoryIcon(type: PhoneCopyCategoryType): ImageVector = when (type)
     PhoneCopyCategoryType.VIDEOS -> Icons.Default.VideoLibrary
     PhoneCopyCategoryType.MUSIC -> Icons.Default.MusicNote
     PhoneCopyCategoryType.DOCUMENTS -> Icons.Default.Description
-    PhoneCopyCategoryType.CONTACTS -> Icons.Default.Contacts
-    PhoneCopyCategoryType.CALL_LOGS -> Icons.Default.Call
-    PhoneCopyCategoryType.SMS -> Icons.Default.Sms
 }
 
 private fun categoryName(type: PhoneCopyCategoryType): String = when (type) {
@@ -340,8 +299,5 @@ private fun categoryName(type: PhoneCopyCategoryType): String = when (type) {
     PhoneCopyCategoryType.PHOTOS -> "Photos"
     PhoneCopyCategoryType.VIDEOS -> "Videos"
     PhoneCopyCategoryType.MUSIC -> "Music & Audio"
-    PhoneCopyCategoryType.DOCUMENTS -> "Documents"
-    PhoneCopyCategoryType.CONTACTS -> "Contacts (.vcf vCard)"
-    PhoneCopyCategoryType.CALL_LOGS -> "Call Logs (.json backup)"
-    PhoneCopyCategoryType.SMS -> "SMS Messages (.json backup)"
+    PhoneCopyCategoryType.DOCUMENTS -> "Documents & Files"
 }

@@ -1,7 +1,8 @@
 package com.example.viewmodel
 
 import android.app.Application
-import android.graphics.Bitmap
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FlashShareApp
@@ -16,6 +17,7 @@ import com.example.data.model.StorageInfo
 import com.example.data.model.TransferItem
 import com.example.transfer.AudioPlayerState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,12 +26,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 data class ExtractionUiState(
     val activeVideoName: String? = null,
     val progress: Float = 0f,
     val lastMessage: String? = null
 )
 
+@Immutable
 data class DashboardUiState(
     val isLoadingApps: Boolean = false,
     val isLoadingMedia: Boolean = false,
@@ -69,20 +73,27 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(DashboardUiState())
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
+    // In-memory cache flags so switching tabs never rescans or reloads data
+    @Volatile private var appsLoaded = false
+    @Volatile private var mediaLoaded = false
+    @Volatile private var filesLoaded = false
+
     init {
-        refreshAllData()
+        refreshAllData(force = false)
     }
 
-    fun refreshAllData() {
-        loadApps()
-        loadMedia()
-        loadFilesAndStorage()
+    fun refreshAllData(force: Boolean = true) {
+        if (force || !appsLoaded) loadApps(force)
+        if (force || !mediaLoaded) loadMedia(force)
+        if (force || !filesLoaded) loadFilesAndStorage(force)
     }
 
-    fun loadApps() {
-        viewModelScope.launch {
+    fun loadApps(force: Boolean = false) {
+        if (!force && appsLoaded) return
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isLoadingApps = true) }
             val (local, system) = app.appRepository.loadInstalledApps()
+            appsLoaded = true
             _uiState.update {
                 it.copy(
                     isLoadingApps = false,
@@ -93,12 +104,17 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun loadMedia() {
-        viewModelScope.launch {
+    fun loadMedia(force: Boolean = false) {
+        if (!force && mediaLoaded) return
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isLoadingMedia = true) }
-            val photos = app.mediaRepository.loadPhotos()
-            val music = app.mediaRepository.loadMusic()
-            val videos = app.mediaRepository.loadVideos()
+            val photosDeferred = async { app.mediaRepository.loadPhotos() }
+            val musicDeferred = async { app.mediaRepository.loadMusic() }
+            val videosDeferred = async { app.mediaRepository.loadVideos() }
+            val photos = photosDeferred.await()
+            val music = musicDeferred.await()
+            val videos = videosDeferred.await()
+            mediaLoaded = true
             _uiState.update {
                 it.copy(
                     isLoadingMedia = false,
@@ -110,12 +126,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun loadFilesAndStorage() {
-        viewModelScope.launch {
+    fun loadFilesAndStorage(force: Boolean = false) {
+        if (!force && filesLoaded) return
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isLoadingFiles = true) }
-            val storage = app.fileRepository.getStorageInfo()
-            val downloads = app.fileRepository.loadDownloadedFiles(userPreferences.value.downloadDirectoryPath)
-            val buckets = app.fileRepository.scanSmartBuckets()
+            val downloadPath = userPreferences.value.downloadDirectoryPath
+            val storageDeferred = async { app.fileRepository.getStorageInfo() }
+            val downloadsDeferred = async { app.fileRepository.loadDownloadedFiles(downloadPath) }
+            val bucketsDeferred = async { app.fileRepository.scanSmartBuckets() }
+            val storage = storageDeferred.await()
+            val downloads = downloadsDeferred.await()
+            val buckets = bucketsDeferred.await()
+            filesLoaded = true
             _uiState.update {
                 it.copy(
                     isLoadingFiles = false,
@@ -127,7 +149,17 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun getAppIcon(packageName: String): Bitmap? = app.appRepository.getAppIconBitmap(packageName)
+    fun getCachedAppIcon(packageName: String): ImageBitmap? =
+        app.appRepository.getCachedAppIcon(packageName)
+
+    suspend fun loadAppIcon(packageName: String): ImageBitmap? =
+        app.appRepository.loadAppIcon(packageName)
+
+    fun getCachedVideoThumbnail(videoId: Long): ImageBitmap? =
+        app.mediaRepository.getCachedVideoThumbnail(videoId)
+
+    suspend fun loadVideoThumbnail(video: MediaItem): ImageBitmap? =
+        app.mediaRepository.loadVideoThumbnail(video)
 
     fun toggleSelect(item: TransferItem) {
         _uiState.update { state ->
@@ -136,6 +168,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 updated.remove(item.id)
             } else {
                 updated[item.id] = item
+            }
+            state.copy(selectedItems = updated)
+        }
+    }
+
+    fun toggleSelectAll(items: List<TransferItem>) {
+        if (items.isEmpty()) return
+        _uiState.update { state ->
+            val updated = state.selectedItems.toMutableMap()
+            val allSelected = items.all { updated.containsKey(it.id) }
+            if (allSelected) {
+                items.forEach { updated.remove(it.id) }
+            } else {
+                items.forEach { updated[it.id] = it }
             }
             state.copy(selectedItems = updated)
         }
@@ -163,7 +209,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openStorageExplorer(path: String = app.fileRepository.rootStoragePath) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val entries = app.fileRepository.listDirectory(path)
             _uiState.update {
                 it.copy(
@@ -206,7 +252,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun stopAudio() = app.miniAudioPlayer.stop()
 
     fun extractAudioFromVideo(video: MediaItem) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update {
                 it.copy(
                     extractionState = ExtractionUiState(
@@ -239,8 +285,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             if (result.success) {
-                loadMedia()
-                loadFilesAndStorage()
+                loadMedia(force = true)
+                loadFilesAndStorage(force = true)
             }
         }
     }
@@ -264,7 +310,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun completeOnboarding() {
         viewModelScope.launch {
             app.preferencesStore.setOnboardingCompleted(true)
-            refreshAllData()
+            refreshAllData(force = true)
         }
     }
 
@@ -283,7 +329,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun setDownloadPath(path: String) {
         viewModelScope.launch {
             app.preferencesStore.setDownloadDirectoryPath(path)
-            loadFilesAndStorage()
+            loadFilesAndStorage(force = true)
         }
     }
 

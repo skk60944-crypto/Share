@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,7 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,13 +40,12 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,18 +56,27 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.R
 import com.example.data.model.FileEntry
 import com.example.data.model.MediaItem
@@ -90,10 +102,14 @@ fun PhotoTabContent(
     selectedIds: Set<String>,
     searchQuery: String,
     onSelectFolder: (String) -> Unit,
-    onToggleSelect: (TransferItem) -> Unit
+    onToggleSelect: (TransferItem) -> Unit,
+    onToggleSelectAll: (List<TransferItem>) -> Unit
 ) {
-    val folders = remember(photos) {
-        listOf("All") + photos.map { it.bucketName }.distinct().sorted()
+    val context = LocalContext.current
+    var photoSubTab by remember { mutableIntStateOf(0) } // 0 = Photos, 1 = Folders
+
+    val folderGroups = remember(photos) {
+        photos.groupBy { it.bucketName }.entries.sortedByDescending { it.value.size }
     }
     val filtered = remember(photos, selectedFolder, searchQuery) {
         photos.filter { item ->
@@ -102,99 +118,244 @@ fun PhotoTabContent(
         }
     }
     val grouped = remember(filtered) {
-        filtered.groupBy { FormatUtils.formatDateGroup(it.dateAddedSec) }
+        filtered.groupBy { it.dateGroupLabel.ifBlank { FormatUtils.formatDateGroup(it.dateAddedSec) } }
     }
 
     if (photos.isEmpty()) {
         EmptyTabPlaceholder(
             icon = Icons.Default.PhotoLibrary,
             title = "No photos found",
-            subtitle = "Grant media access or take photos to share them offline at full original resolution."
+            subtitle = "Grant storage access or take photos to share them offline at full original resolution."
         )
         return
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Segmented Sub-Tabs for total photo count & Folders
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant
         ) {
-            items(folders) { folder ->
-                FilterChip(
-                    selected = folder == selectedFolder,
-                    onClick = { onSelectFolder(folder) },
-                    label = { Text(folder) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = EmeraldPrimary,
-                        selectedLabelColor = Color.White
+            Row(modifier = Modifier.padding(4.dp)) {
+                val photosTitle = if (selectedFolder == "All") {
+                    "Photos (${photos.size})"
+                } else {
+                    "$selectedFolder (${filtered.size})"
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (photoSubTab == 0) EmeraldPrimary else Color.Transparent)
+                        .clickable {
+                            photoSubTab = 0
+                            if (selectedFolder != "All") onSelectFolder("All")
+                        }
+                        .padding(vertical = 9.dp)
+                        .testTag("photo_subtab_all"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = photosTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (photoSubTab == 0) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (photoSubTab == 1) EmeraldPrimary else Color.Transparent)
+                        .clickable { photoSubTab = 1 }
+                        .padding(vertical = 9.dp)
+                        .testTag("photo_subtab_folders"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Folders (${folderGroups.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (photoSubTab == 1) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
-        LazyColumn(
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 140.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            grouped.forEach { (dateLabel, itemsInDate) ->
-                item(key = "date_$dateLabel") {
-                    Text(
-                        text = "$dateLabel (${itemsInDate.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
-                    )
-                }
-                val rows = itemsInDate.chunked(3)
-                items(rows, key = { "photo_row_${it.first().id}" }) { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        if (photoSubTab == 1) {
+            LazyColumn(
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 156.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(
+                    items = folderGroups,
+                    key = { it.key },
+                    contentType = { "photo_folder_row" }
+                ) { (folderName, folderPhotos) ->
+                    val thumbReq = remember(folderPhotos.first().uri) {
+                        ImageRequest.Builder(context)
+                            .data(folderPhotos.first().uri)
+                            .size(168)
+                            .precision(Precision.INEXACT)
+                            .crossfade(false)
+                            .build()
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelectFolder(folderName)
+                                photoSubTab = 0
+                            }
                     ) {
-                        for (photo in rowItems) {
-                            val tItem = photo.toTransferItem()
-                            val selected = tItem.id in selectedIds
-                            Box(
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AsyncImage(
+                                model = thumbReq,
+                                contentDescription = folderName,
+                                contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .aspectRatio(1f)
+                                    .size(56.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .border(
-                                        width = if (selected) 2.5.dp else 0.dp,
-                                        color = if (selected) EmeraldBright else Color.Transparent,
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
-                                    .clickable { onToggleSelect(tItem) }
-                            ) {
-                                AsyncImage(
-                                    model = photo.uri,
-                                    contentDescription = photo.name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(folderName, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "${folderPhotos.size} photos",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldBright
                                 )
-                                if (selected) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(EmeraldPrimary.copy(alpha = 0.25f))
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Default.CheckCircle,
-                                        contentDescription = "Selected",
-                                        tint = EmeraldGlow,
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .size(22.dp)
-                                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
-                                    )
-                                }
                             }
                         }
-                        repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             }
+        } else {
+            // Single flat LazyVerticalGrid with downsampled thumbnails, stable keys & contentTypes
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 156.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                grouped.forEach { (dateLabel, itemsInDate) ->
+                    val allDateSelected = itemsInDate.isNotEmpty() && itemsInDate.all { it.selectionId in selectedIds }
+
+                    item(
+                        key = "date_$dateLabel",
+                        span = { GridItemSpan(maxLineSpan) },
+                        contentType = "photo_date_header"
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 2.dp, start = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "$dateLabel (${itemsInDate.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onToggleSelectAll(itemsInDate.map { it.toTransferItem() }) },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("photo_date_select_all_$dateLabel")
+                            ) {
+                                Icon(
+                                    imageVector = if (allDateSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                    contentDescription = "Select all photos from $dateLabel",
+                                    tint = if (allDateSelected) EmeraldBright else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    items(
+                        items = itemsInDate,
+                        key = { it.id },
+                        contentType = { "photo_tile" }
+                    ) { photo ->
+                        PhotoGridTile(
+                            photo = photo,
+                            selected = photo.selectionId in selectedIds,
+                            onToggleSelect = onToggleSelect
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoGridTile(
+    photo: MediaItem,
+    selected: Boolean,
+    onToggleSelect: (TransferItem) -> Unit
+) {
+    val context = LocalContext.current
+    val imageRequest = remember(photo.uri) {
+        ImageRequest.Builder(context)
+            .data(photo.uri)
+            .size(240)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .build()
+    }
+    val onTileClick = remember(photo.id, onToggleSelect) {
+        { onToggleSelect(photo.toTransferItem()) }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(
+                width = if (selected) 2.5.dp else 0.dp,
+                color = if (selected) EmeraldBright else Color.Transparent,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onTileClick)
+    ) {
+        AsyncImage(
+            model = imageRequest,
+            contentDescription = photo.name,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(EmeraldPrimary.copy(alpha = 0.25f))
+            )
+            Icon(
+                imageVector = Icons.Default.CheckCircle,
+                contentDescription = "Selected",
+                tint = EmeraldGlow,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+            )
         }
     }
 }
@@ -236,19 +397,25 @@ fun MusicTabContent(
         }
 
         LazyColumn(
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 140.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 156.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(filtered, key = { it.id }) { track ->
-                val tItem = track.toTransferItem()
-                val selected = tItem.id in selectedIds
+            items(
+                items = filtered,
+                key = { it.id },
+                contentType = { "music_row" }
+            ) { track ->
+                val selected = track.selectionId in selectedIds
                 val isCurrent = playerState.currentTrack?.id == track.id
+                val onTrackToggle = remember(track.id, onToggleSelect) {
+                    { onToggleSelect(track.toTransferItem()) }
+                }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = if (selected) EmeraldContainerDark else MaterialTheme.colorScheme.surface,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onToggleSelect(tItem) }
+                        .clickable(onClick = onTrackToggle)
                 ) {
                     Row(
                         modifier = Modifier.padding(10.dp),
@@ -270,14 +437,14 @@ fun MusicTabContent(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${FormatUtils.formatDuration(track.durationMs)} • ${FormatUtils.formatSize(track.sizeBytes)}",
+                                text = "${track.formattedDuration} • ${track.formattedSize}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Checkbox(
                             checked = selected,
-                            onCheckedChange = { onToggleSelect(tItem) },
+                            onCheckedChange = { onTrackToggle() },
                             colors = CheckboxDefaults.colors(checkedColor = EmeraldBright)
                         )
                     }
@@ -355,6 +522,8 @@ fun VideoTabContent(
     selectedIds: Set<String>,
     searchQuery: String,
     extractionState: ExtractionUiState,
+    getCachedVideoThumbnail: (Long) -> ImageBitmap?,
+    loadVideoThumbnail: suspend (MediaItem) -> ImageBitmap?,
     onExtractAudio: (MediaItem) -> Unit,
     onToggleSelect: (TransferItem) -> Unit
 ) {
@@ -400,93 +569,135 @@ fun VideoTabContent(
         }
 
         LazyColumn(
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 140.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 156.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(filtered, key = { it.id }) { video ->
-                val tItem = video.toTransferItem()
-                val selected = tItem.id in selectedIds
+            items(
+                items = filtered,
+                key = { it.id },
+                contentType = { "video_row" }
+            ) { video ->
+                VideoRowItem(
+                    video = video,
+                    selected = video.selectionId in selectedIds,
+                    extractionBusy = extractionState.activeVideoName != null,
+                    getCachedVideoThumbnail = getCachedVideoThumbnail,
+                    loadVideoThumbnail = loadVideoThumbnail,
+                    onExtractAudio = onExtractAudio,
+                    onToggleSelect = onToggleSelect
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoRowItem(
+    video: MediaItem,
+    selected: Boolean,
+    extractionBusy: Boolean,
+    getCachedVideoThumbnail: (Long) -> ImageBitmap?,
+    loadVideoThumbnail: suspend (MediaItem) -> ImageBitmap?,
+    onExtractAudio: (MediaItem) -> Unit,
+    onToggleSelect: (TransferItem) -> Unit
+) {
+    val cachedThumb = remember(video.id) { getCachedVideoThumbnail(video.id) }
+    val thumbBitmap by produceState<ImageBitmap?>(initialValue = cachedThumb, key1 = video.id) {
+        if (value == null) {
+            value = loadVideoThumbnail(video)
+        }
+    }
+    val onRowToggle = remember(video.id, onToggleSelect) {
+        { onToggleSelect(video.toTransferItem()) }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) EmeraldContainerDark else MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onRowToggle)
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 86.dp, height = 56.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF1A1E1C)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap!!,
+                        contentDescription = video.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.VideoLibrary,
+                        contentDescription = null,
+                        tint = EmeraldBright.copy(alpha = 0.55f),
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (selected) EmeraldContainerDark else MaterialTheme.colorScheme.surface,
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(4.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onToggleSelect(tItem) }
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 86.dp, height = 56.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color.Black),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AsyncImage(
-                                model = video.uri,
-                                contentDescription = video.name,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.72f),
-                                shape = RoundedCornerShape(4.dp),
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(4.dp)
-                            ) {
-                                Text(
-                                    text = FormatUtils.formatDuration(video.durationMs),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = video.name,
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = FormatUtils.formatSize(video.sizeBytes),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            OutlinedButton(
-                                onClick = { onExtractAudio(video) },
-                                enabled = extractionState.activeVideoName == null,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AudioFile,
-                                    contentDescription = null,
-                                    tint = EmeraldBright,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = stringResource(R.string.extract_audio),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = EmeraldBright
-                                )
-                            }
-                        }
-                        Checkbox(
-                            checked = selected,
-                            onCheckedChange = { onToggleSelect(tItem) },
-                            colors = CheckboxDefaults.colors(checkedColor = EmeraldBright)
-                        )
-                    }
+                    Text(
+                        text = video.formattedDuration,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
                 }
             }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = video.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = video.formattedSize,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = { onExtractAudio(video) },
+                    enabled = !extractionBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AudioFile,
+                        contentDescription = null,
+                        tint = EmeraldBright,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.extract_audio),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EmeraldBright
+                    )
+                }
+            }
+            Checkbox(
+                checked = selected,
+                onCheckedChange = { onRowToggle() },
+                colors = CheckboxDefaults.colors(checkedColor = EmeraldBright)
+            )
         }
     }
 }
@@ -542,13 +753,17 @@ fun FileTabContent(
                 )
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 140.dp),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 156.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(filtered, key = { it.path }) { entry ->
+                    items(
+                        items = filtered,
+                        key = { it.path },
+                        contentType = { if (it.isDirectory) "dir_row" else "file_row" }
+                    ) { entry ->
                         FileEntryRow(
                             entry = entry,
-                            selected = !entry.isDirectory && entry.toTransferItem().id in selectedIds,
+                            selected = !entry.isDirectory && entry.selectionId in selectedIds,
                             onClick = {
                                 if (entry.isDirectory) onEnterDirectory(entry.path)
                                 else onToggleSelect(entry.toTransferItem())
@@ -591,13 +806,17 @@ fun FileTabContent(
                 )
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 140.dp),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 156.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(filtered, key = { it.path }) { entry ->
+                    items(
+                        items = filtered,
+                        key = { it.path },
+                        contentType = { "file_row" }
+                    ) { entry ->
                         FileEntryRow(
                             entry = entry,
-                            selected = entry.toTransferItem().id in selectedIds,
+                            selected = entry.selectionId in selectedIds,
                             onClick = { onToggleSelect(entry.toTransferItem()) }
                         )
                     }
@@ -608,11 +827,21 @@ fun FileTabContent(
     }
 
     // Mode 3: Main File Manager Overview (Storage bar + Smart Buckets)
+    val bucketOrder = remember {
+        listOf(
+            Triple(SmartBucketType.DOCUMENTS, Icons.Default.Description, CyanAccent),
+            Triple(SmartBucketType.EBOOKS, Icons.Default.MenuBook, AmberAccent),
+            Triple(SmartBucketType.APKS, Icons.Default.Android, EmeraldBright),
+            Triple(SmartBucketType.ARCHIVES, Icons.Default.Archive, VioletAccent),
+            Triple(SmartBucketType.BIG_FILES, Icons.Default.Storage, Color(0xFFFF7043))
+        )
+    }
+
     LazyColumn(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 140.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 156.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item(key = "phone_storage_card") {
+        item(key = "phone_storage_card", contentType = "storage_card") {
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -665,7 +894,7 @@ fun FileTabContent(
             }
         }
 
-        item(key = "buckets_title") {
+        item(key = "buckets_title", contentType = "section_title") {
             Text(
                 text = "Smart Categories",
                 style = MaterialTheme.typography.titleSmall,
@@ -674,15 +903,11 @@ fun FileTabContent(
             )
         }
 
-        val bucketOrder = listOf(
-            Triple(SmartBucketType.DOCUMENTS, Icons.Default.Description, CyanAccent),
-            Triple(SmartBucketType.EBOOKS, Icons.Default.MenuBook, AmberAccent),
-            Triple(SmartBucketType.APKS, Icons.Default.Android, EmeraldBright),
-            Triple(SmartBucketType.ARCHIVES, Icons.Default.Archive, VioletAccent),
-            Triple(SmartBucketType.BIG_FILES, Icons.Default.Storage, Color(0xFFFF7043))
-        )
-
-        items(bucketOrder, key = { it.first.name }) { (type, icon, tint) ->
+        items(
+            items = bucketOrder,
+            key = { it.first.name },
+            contentType = { "bucket_card" }
+        ) { (type, icon, tint) ->
             val summary = smartBuckets[type]
             SmartBucketCard(
                 title = bucketTitle(type),
@@ -785,7 +1010,7 @@ private fun FileEntryRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (entry.isDirectory) "${entry.childCount} items" else FormatUtils.formatSize(entry.sizeBytes),
+                    text = if (entry.isDirectory) "${entry.childCount} items" else entry.formattedSize,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

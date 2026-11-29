@@ -2,13 +2,46 @@ package com.example.data.repository
 
 import android.content.ContentUris
 import android.content.Context
+import android.os.Build
 import android.provider.MediaStore
+import android.util.LruCache
+import android.util.Size
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.example.data.model.ItemCategory
 import com.example.data.model.MediaItem
+import com.example.util.FormatUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class MediaRepository(private val context: Context) {
+
+    private val videoThumbCache = LruCache<Long, ImageBitmap>(160)
+
+    fun getCachedVideoThumbnail(videoId: Long): ImageBitmap? = videoThumbCache.get(videoId)
+
+    suspend fun loadVideoThumbnail(video: MediaItem): ImageBitmap? {
+        videoThumbCache.get(video.id)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            videoThumbCache.get(video.id)?.let { return@withContext it }
+            try {
+                val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(video.uri, Size(240, 150), null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaStore.Video.Thumbnails.getThumbnail(
+                        context.contentResolver,
+                        video.id,
+                        MediaStore.Video.Thumbnails.MINI_KIND,
+                        null
+                    )
+                }
+                bmp?.asImageBitmap()?.also { videoThumbCache.put(video.id, it) }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
 
     suspend fun loadPhotos(): List<MediaItem> = withContext(Dispatchers.IO) {
         val result = mutableListOf<MediaItem>()
@@ -42,6 +75,7 @@ class MediaRepository(private val context: Context) {
                     val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                     val size = cursor.getLong(sizeCol)
                     if (size <= 0L) continue
+                    val dateSec = cursor.getLong(dateCol)
                     result.add(
                         MediaItem(
                             id = id,
@@ -49,10 +83,12 @@ class MediaRepository(private val context: Context) {
                             path = cursor.getString(dataCol) ?: "",
                             uri = uri,
                             sizeBytes = size,
-                            dateAddedSec = cursor.getLong(dateCol),
+                            dateAddedSec = dateSec,
                             bucketName = cursor.getString(bucketCol) ?: "Gallery",
                             mimeType = cursor.getString(mimeCol) ?: "image/*",
-                            category = ItemCategory.PHOTO
+                            category = ItemCategory.PHOTO,
+                            formattedSize = FormatUtils.formatSize(size),
+                            dateGroupLabel = FormatUtils.formatDateGroup(dateSec)
                         )
                     )
                 }
@@ -97,6 +133,7 @@ class MediaRepository(private val context: Context) {
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
                     val size = cursor.getLong(sizeCol)
                     if (size <= 0L) continue
+                    val durationMs = cursor.getLong(durCol)
                     result.add(
                         MediaItem(
                             id = id,
@@ -104,11 +141,13 @@ class MediaRepository(private val context: Context) {
                             path = cursor.getString(dataCol) ?: "",
                             uri = uri,
                             sizeBytes = size,
-                            durationMs = cursor.getLong(durCol),
+                            durationMs = durationMs,
                             dateAddedSec = cursor.getLong(dateCol),
                             bucketName = "Music",
                             mimeType = cursor.getString(mimeCol) ?: "audio/*",
-                            category = ItemCategory.MUSIC
+                            category = ItemCategory.MUSIC,
+                            formattedSize = FormatUtils.formatSize(size),
+                            formattedDuration = FormatUtils.formatDuration(durationMs)
                         )
                     )
                 }
@@ -155,6 +194,7 @@ class MediaRepository(private val context: Context) {
                     val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
                     val size = cursor.getLong(sizeCol)
                     if (size <= 0L) continue
+                    val durationMs = cursor.getLong(durCol)
                     result.add(
                         MediaItem(
                             id = id,
@@ -162,11 +202,13 @@ class MediaRepository(private val context: Context) {
                             path = cursor.getString(dataCol) ?: "",
                             uri = uri,
                             sizeBytes = size,
-                            durationMs = cursor.getLong(durCol),
+                            durationMs = durationMs,
                             dateAddedSec = cursor.getLong(dateCol),
                             bucketName = cursor.getString(bucketCol) ?: "Videos",
                             mimeType = cursor.getString(mimeCol) ?: "video/*",
-                            category = ItemCategory.VIDEO
+                            category = ItemCategory.VIDEO,
+                            formattedSize = FormatUtils.formatSize(size),
+                            formattedDuration = FormatUtils.formatDuration(durationMs)
                         )
                     )
                 }
