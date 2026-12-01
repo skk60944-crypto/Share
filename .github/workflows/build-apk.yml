@@ -81,11 +81,55 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "Keystore found - Building Signed Release APK..."
             echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > release.jks
-            ORIG_KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            CLEAN_STORE_PASS=$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '\r\n')
+            CLEAN_KEY_PASS=$(printf '%s' "$KEY_PASSWORD" | tr -d '\r\n')
+            ORIG_KEY_PASSWORD="${CLEAN_KEY_PASS:-$CLEAN_STORE_PASS}"
+            CLEAN_ALIAS=$(printf '%s' "$KEY_ALIAS" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
-            if [ "$KEY_ALIAS" = "upload" ]; then
+            # Inspect release.jks to verify it opens and locate its PrivateKeyEntry alias
+            KEYTOOL_OUT=$(keytool -list -v -keystore release.jks -storepass "$CLEAN_STORE_PASS" 2>&1) || {
+              echo "ERROR: release.jks khola jayni! ANDROID_KEYSTORE_BASE64 ba KEYSTORE_PASSWORD secret check koro."
+              exit 1
+            }
+
+            if echo "$KEYTOOL_OUT" | grep -qi "Keystore type:.*PKCS12"; then
+              ORIG_KEY_PASSWORD="$CLEAN_STORE_PASS"
+            fi
+
+            PRIVATE_ALIASES=$(printf '%s\n' "$KEYTOOL_OUT" | awk '
+              /^Alias name:/ {
+                sub(/^Alias name:[[:space:]]*/, "");
+                alias = $0;
+              }
+              /^Entry type:.*PrivateKeyEntry/ {
+                if (alias != "") print alias;
+              }
+            ')
+            if [ -z "$PRIVATE_ALIASES" ]; then
+              PRIVATE_ALIASES=$(keytool -list -keystore release.jks -storepass "$CLEAN_STORE_PASS" 2>/dev/null \
+                | grep -i "PrivateKeyEntry" | cut -d',' -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            fi
+
+            if [ -z "$PRIVATE_ALIASES" ]; then
+              echo "ERROR: release.jks-er bhitore kono PrivateKeyEntry nei! Nischit koro je ANDROID_KEYSTORE_BASE64-e tomar .jks/.keystore file dewa ache (sudhu certificate noy)."
+              exit 1
+            fi
+
+            MATCHED_ALIAS=""
+            if [ -n "$CLEAN_ALIAS" ]; then
+              MATCHED_ALIAS=$(printf '%s\n' "$PRIVATE_ALIASES" | grep -i -x -F -- "$CLEAN_ALIAS" | head -n 1 || true)
+            fi
+
+            if [ -n "$MATCHED_ALIAS" ]; then
+              RESOLVED_ALIAS="$MATCHED_ALIAS"
+            else
+              RESOLVED_ALIAS=$(printf '%s\n' "$PRIVATE_ALIASES" | head -n 1)
+              echo "Notice: KEY_ALIAS secret keystore-er alias-er sathe meleni; release.jks theke automatic PrivateKeyEntry alias select kora hoyeche."
+            fi
+
+            if [ "$RESOLVED_ALIAS" = "upload" ]; then
               export KEYSTORE_PATH="$PWD/release.jks"
-              export STORE_PASSWORD="$KEYSTORE_PASSWORD"
+              export STORE_PASSWORD="$CLEAN_STORE_PASS"
               export KEY_PASSWORD="$ORIG_KEY_PASSWORD"
               $GRADLE_CMD assembleRelease --no-daemon --stacktrace
 
@@ -124,13 +168,26 @@ jobs:
 
               BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
               "$BUILD_TOOLS/zipalign" -f -v -p 4 "$RAW_APK" aligned.apk
-              "$BUILD_TOOLS/apksigner" sign \
+              if ! "$BUILD_TOOLS/apksigner" sign \
                 --ks release.jks \
-                --ks-key-alias "$KEY_ALIAS" \
-                --ks-pass "pass:$KEYSTORE_PASSWORD" \
+                --ks-key-alias "$RESOLVED_ALIAS" \
+                --ks-pass "pass:$CLEAN_STORE_PASS" \
                 --key-pass "pass:$ORIG_KEY_PASSWORD" \
                 --out "release_output/FlashShare-v1.0.${{ github.run_number }}-release.apk" \
-                aligned.apk
+                aligned.apk; then
+                if [ "$ORIG_KEY_PASSWORD" != "$CLEAN_STORE_PASS" ]; then
+                  echo "Retrying apksigner with store password as key password..."
+                  "$BUILD_TOOLS/apksigner" sign \
+                    --ks release.jks \
+                    --ks-key-alias "$RESOLVED_ALIAS" \
+                    --ks-pass "pass:$CLEAN_STORE_PASS" \
+                    --key-pass "pass:$CLEAN_STORE_PASS" \
+                    --out "release_output/FlashShare-v1.0.${{ github.run_number }}-release.apk" \
+                    aligned.apk
+                else
+                  exit 1
+                fi
+              fi
               "$BUILD_TOOLS/apksigner" verify "release_output/FlashShare-v1.0.${{ github.run_number }}-release.apk"
 
               rm -f my-upload-key.jks aligned.apk
