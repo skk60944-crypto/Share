@@ -81,10 +81,12 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "Keystore found - Building Signed Release APK..."
             echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > release.jks
+            ORIG_KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
 
             if [ "$KEY_ALIAS" = "upload" ]; then
               export KEYSTORE_PATH="$PWD/release.jks"
               export STORE_PASSWORD="$KEYSTORE_PASSWORD"
+              export KEY_PASSWORD="$ORIG_KEY_PASSWORD"
               $GRADLE_CMD assembleRelease --no-daemon --stacktrace
 
               RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -94,20 +96,24 @@ jobs:
               fi
               cp "$RAW_APK" "release_output/FlashShare-v1.0.${{ github.run_number }}-release.apk"
             else
-              # Temporary keystore matching build.gradle.kts alias 'upload', then re-signed with user's actual alias
+              # Temporary PKCS12 keystore matching build.gradle.kts alias 'upload', then re-signed with user's actual alias.
+              # PKCS12 requires storepass and keypass to be identical (JDK 21 ignores a different -keypass).
+              rm -f my-upload-key.jks aligned.apk
+              TEMP_PASS="temppass1234"
               keytool -genkeypair -v \
                 -keystore my-upload-key.jks \
-                -storepass tempstorepass \
+                -storetype PKCS12 \
+                -storepass "$TEMP_PASS" \
                 -alias upload \
-                -keypass tempkeypass \
+                -keypass "$TEMP_PASS" \
                 -keyalg RSA \
                 -keysize 2048 \
                 -validity 1 \
                 -dname "CN=Temp,O=Temp,C=US"
 
               export KEYSTORE_PATH="$PWD/my-upload-key.jks"
-              export STORE_PASSWORD="tempstorepass"
-              export KEY_PASSWORD="tempkeypass"
+              export STORE_PASSWORD="$TEMP_PASS"
+              export KEY_PASSWORD="$TEMP_PASS"
               $GRADLE_CMD assembleRelease --no-daemon --stacktrace
 
               RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -117,14 +123,15 @@ jobs:
               fi
 
               BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
-              "$BUILD_TOOLS/zipalign" -v -p 4 "$RAW_APK" aligned.apk
+              "$BUILD_TOOLS/zipalign" -f -v -p 4 "$RAW_APK" aligned.apk
               "$BUILD_TOOLS/apksigner" sign \
                 --ks release.jks \
                 --ks-key-alias "$KEY_ALIAS" \
                 --ks-pass "pass:$KEYSTORE_PASSWORD" \
-                --key-pass "pass:${{ secrets.KEY_PASSWORD }}" \
+                --key-pass "pass:$ORIG_KEY_PASSWORD" \
                 --out "release_output/FlashShare-v1.0.${{ github.run_number }}-release.apk" \
                 aligned.apk
+              "$BUILD_TOOLS/apksigner" verify "release_output/FlashShare-v1.0.${{ github.run_number }}-release.apk"
 
               rm -f my-upload-key.jks aligned.apk
             fi
