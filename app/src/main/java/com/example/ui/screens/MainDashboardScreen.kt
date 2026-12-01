@@ -791,8 +791,20 @@ fun MainDashboardScreen(
 
                     // STATE B: Waiting / Minimized Sender Mini Status Bar (hides Bottom Nav Bar & floating pills)
                     isWaitingMinimizedBar -> {
+                        val qrPayload = transferSession.qrPayload
+                        val barTitle = when {
+                            qrPayload != null && qrPayload.ssid.isNotBlank() -> "Waiting for Receiver ${qrPayload.ssid}"
+                            qrPayload != null && qrPayload.hostIp.isNotBlank() -> "Waiting on ${qrPayload.hostIp}"
+                            else -> "Starting FlashShare hotspot..."
+                        }
+                        val barSubtitle = when {
+                            qrPayload == null -> "Preparing direct Wi-Fi channel • Tap to view QR"
+                            qrPayload.mode == "LAN" -> "Local Wi-Fi (${qrPayload.hostIp}) • Tap to reopen QR"
+                            else -> "Tap to reopen QR code"
+                        }
                         WaitingMinimizedSenderBar(
-                            ssid = transferSession.qrPayload?.ssid?.ifBlank { "FlashShare" } ?: "FlashShare",
+                            title = barTitle,
+                            subtitle = barSubtitle,
                             onRestore = onRestoreSenderQr,
                             onRequestStop = { showStopWaitingDialog = true }
                         )
@@ -1031,7 +1043,8 @@ fun MainDashboardScreen(
 
 @Composable
 private fun WaitingMinimizedSenderBar(
-    ssid: String,
+    title: String,
+    subtitle: String,
     onRestore: () -> Unit,
     onRequestStop: () -> Unit
 ) {
@@ -1079,7 +1092,7 @@ private fun WaitingMinimizedSenderBar(
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Waiting for Receiver $ssid",
+                    text = title,
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.SemiBold,
@@ -1087,9 +1100,11 @@ private fun WaitingMinimizedSenderBar(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Tap to reopen QR code",
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = EmeraldBright
+                    color = EmeraldBright,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             IconButton(

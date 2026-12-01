@@ -91,6 +91,7 @@ class SocketTransferEngine(
     private val pendingResumeOffsets = ConcurrentHashMap<String, CompletableDeferred<Long>>()
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val outgoingSeq = AtomicInteger(0)
+    private val sessionGeneration = AtomicInteger(0)
 
     private val _sessionState = MutableStateFlow(TransferSessionState())
     val sessionState: StateFlow<TransferSessionState> = _sessionState.asStateFlow()
@@ -199,15 +200,22 @@ class SocketTransferEngine(
         }
     }
 
-    fun startSenderServer(
+    /**
+     * Immediately binds the TCP ServerSocket on Dispatchers.IO so the port is open and ready
+     * to accept peer connections BEFORE Wi-Fi Direct / Hotspot negotiation completes.
+     */
+    fun startSenderSocketListener(
         items: List<TransferItem>,
         deviceName: String,
-        qrPayload: QrConnectionPayload,
+        port: Int,
         outputDir: File,
         onProgressNotification: (title: String, detail: String, progressPct: Int) -> Unit,
         onFinished: () -> Unit
     ) {
-        cancelTransfer()
+        val preserveMinimized = _sessionState.value.isMinimized &&
+            (_sessionState.value.phase == ConnectionPhase.PREPARING_HOTSPOT ||
+                _sessionState.value.phase == ConnectionPhase.WAITING_FOR_RECEIVER)
+        val generation = tearDownPreviousSession()
         outgoingChannel = Channel(Channel.UNLIMITED)
         pausedItems.clear()
 
@@ -226,23 +234,36 @@ class SocketTransferEngine(
         items.forEach { outgoingChannel.trySend(it) }
 
         _sessionState.value = TransferSessionState(
-            phase = ConnectionPhase.WAITING_FOR_RECEIVER,
+            phase = ConnectionPhase.PREPARING_HOTSPOT,
             direction = TransferDirection.SENT,
-            qrPayload = qrPayload,
+            qrPayload = null,
             files = initialFiles,
+            isMinimized = preserveMinimized,
             isConnected = false,
-            statusMessage = "Waiting for Receiver ${qrPayload.ssid}"
+            statusMessage = "Starting local Wi-Fi channel..."
         )
 
         activeJob = scope.launch {
+            var localServerSocket: ServerSocket? = null
+            var localClientSocket: Socket? = null
             try {
                 val ss = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(qrPayload.port))
+                    bind(InetSocketAddress(port))
                     soTimeout = 0
+                }
+                localServerSocket = ss
+                if (sessionGeneration.get() != generation) {
+                    try { ss.close() } catch (_: Exception) {}
+                    return@launch
                 }
                 serverSocket = ss
                 val socket = ss.accept()
+                localClientSocket = socket
+                if (sessionGeneration.get() != generation) {
+                    try { socket.close() } catch (_: Exception) {}
+                    return@launch
+                }
                 clientSocket = socket
                 runFullDuplexSession(
                     socket = socket,
@@ -252,22 +273,65 @@ class SocketTransferEngine(
                     onProgressNotification = onProgressNotification
                 )
             } catch (_: CancellationException) {
-                _sessionState.update {
-                    it.copy(phase = ConnectionPhase.IDLE, isConnected = false, statusMessage = "Session closed")
+                if (sessionGeneration.get() == generation) {
+                    _sessionState.update {
+                        it.copy(phase = ConnectionPhase.IDLE, isConnected = false, statusMessage = "Session closed")
+                    }
                 }
             } catch (e: Exception) {
-                _sessionState.update {
-                    it.copy(
-                        phase = ConnectionPhase.ERROR,
-                        isConnected = false,
-                        errorMessage = e.localizedMessage ?: "Socket host error"
-                    )
+                if (sessionGeneration.get() == generation) {
+                    _sessionState.update {
+                        it.copy(
+                            phase = ConnectionPhase.ERROR,
+                            isConnected = false,
+                            errorMessage = e.localizedMessage ?: "Socket host error"
+                        )
+                    }
                 }
             } finally {
-                closeSockets()
-                onFinished()
+                try { localClientSocket?.close() } catch (_: Exception) {}
+                try { localServerSocket?.close() } catch (_: Exception) {}
+                if (sessionGeneration.get() == generation) {
+                    closeSockets()
+                    onFinished()
+                }
             }
         }
+    }
+
+    /**
+     * Publishes the resolved QR payload (from P2P, Hotspot, or LAN fallback) without restarting
+     * the already-listening TCP socket or losing the user's minimized state.
+     */
+    fun publishSenderQrPayload(qrPayload: QrConnectionPayload) {
+        _sessionState.update { state ->
+            if (state.phase == ConnectionPhase.IDLE) return@update state
+            val nextPhase = if (state.isConnected) state.phase else ConnectionPhase.WAITING_FOR_RECEIVER
+            state.copy(
+                phase = nextPhase,
+                qrPayload = qrPayload,
+                statusMessage = "Waiting for Receiver ${qrPayload.ssid}"
+            )
+        }
+    }
+
+    fun startSenderServer(
+        items: List<TransferItem>,
+        deviceName: String,
+        qrPayload: QrConnectionPayload,
+        outputDir: File,
+        onProgressNotification: (title: String, detail: String, progressPct: Int) -> Unit,
+        onFinished: () -> Unit
+    ) {
+        startSenderSocketListener(
+            items = items,
+            deviceName = deviceName,
+            port = qrPayload.port,
+            outputDir = outputDir,
+            onProgressNotification = onProgressNotification,
+            onFinished = onFinished
+        )
+        publishSenderQrPayload(qrPayload)
     }
 
     fun startReceiverClient(
@@ -277,8 +341,7 @@ class SocketTransferEngine(
         onProgressNotification: (title: String, detail: String, progressPct: Int) -> Unit,
         onFinished: () -> Unit
     ) {
-        activeJob?.cancel()
-        closeSockets()
+        val generation = tearDownPreviousSession()
         outgoingChannel = Channel(Channel.UNLIMITED)
         pausedItems.clear()
 
@@ -294,9 +357,12 @@ class SocketTransferEngine(
         }
 
         activeJob = scope.launch {
+            var localSocket: Socket? = null
             try {
                 outputDir.mkdirs()
                 val socket = Socket()
+                localSocket = socket
+                if (sessionGeneration.get() != generation) return@launch
                 clientSocket = socket
                 socket.tcpNoDelay = true
                 socket.receiveBufferSize = 256 * 1024
@@ -311,21 +377,28 @@ class SocketTransferEngine(
                     onProgressNotification = onProgressNotification
                 )
             } catch (_: CancellationException) {
-                _sessionState.update {
-                    it.copy(phase = ConnectionPhase.IDLE, isConnected = false, statusMessage = "Disconnected")
+                if (sessionGeneration.get() == generation) {
+                    _sessionState.update {
+                        it.copy(phase = ConnectionPhase.IDLE, isConnected = false, statusMessage = "Disconnected")
+                    }
                 }
             } catch (e: Exception) {
-                _sessionState.update {
-                    it.copy(
-                        phase = ConnectionPhase.ERROR,
-                        isConnected = false,
-                        rocketStep = RocketConnectionStep.FAILED,
-                        errorMessage = e.localizedMessage ?: "Unable to connect to sender"
-                    )
+                if (sessionGeneration.get() == generation) {
+                    _sessionState.update {
+                        it.copy(
+                            phase = ConnectionPhase.ERROR,
+                            isConnected = false,
+                            rocketStep = RocketConnectionStep.FAILED,
+                            errorMessage = e.localizedMessage ?: "Unable to connect to sender"
+                        )
+                    }
                 }
             } finally {
-                closeSockets()
-                onFinished()
+                try { localSocket?.close() } catch (_: Exception) {}
+                if (sessionGeneration.get() == generation) {
+                    closeSockets()
+                    onFinished()
+                }
             }
         }
     }
@@ -831,7 +904,8 @@ class SocketTransferEngine(
         _sessionState.update { it.copy(isMinimized = minimized) }
     }
 
-    fun cancelTransfer() {
+    private fun tearDownPreviousSession(): Int {
+        val nextGen = sessionGeneration.incrementAndGet()
         val out = activeOutput
         if (out != null) {
             scope.launch {
@@ -849,6 +923,11 @@ class SocketTransferEngine(
         outgoingChannel.close()
         pausedItems.clear()
         closeSockets()
+        return nextGen
+    }
+
+    fun cancelTransfer() {
+        tearDownPreviousSession()
         _sessionState.value = TransferSessionState(phase = ConnectionPhase.IDLE)
     }
 

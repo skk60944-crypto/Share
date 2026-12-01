@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.graphics.Color
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FlashShareApp
@@ -14,13 +15,18 @@ import com.example.data.model.WebPortalMode
 import com.example.data.model.WebServerState
 import com.example.service.TransferForegroundService
 import com.example.transfer.LocalWebServer
+import com.example.transfer.QrCodec
 import com.example.transfer.SocketTransferEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class HardwareChecklistState(
     val wifiEnabled: Boolean = false,
@@ -35,6 +41,13 @@ data class HardwareChecklistState(
 
 class TransferViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as FlashShareApp
+
+    companion object {
+        private const val STAGE1_P2P_TIMEOUT_MS = 2_200L
+        private const val STAGE2_HOTSPOT_TIMEOUT_MS = 800L
+        private const val HARD_HOST_TIMEOUT_MS = 3_000L
+        private const val QR_COLOR_5G = 0xFF00894D.toInt()
+    }
 
     val sessionState: StateFlow<TransferSessionState> = app.socketTransferEngine.sessionState
     val webServerState: StateFlow<WebServerState> = app.localWebServer.state
@@ -55,6 +68,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     val isStartingShareHotspot: StateFlow<Boolean> = _isStartingShareHotspot.asStateFlow()
 
     private var lastReceiverPayload: QrConnectionPayload? = null
+    private var senderHostJob: Job? = null
 
     init {
         refreshHardwareChecklist()
@@ -74,38 +88,107 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         _queuedItems.value = items
     }
 
+    /**
+     * Starts local TCP socket server & HTTP server immediately in parallel on Dispatchers.IO,
+     * then executes the strict 3-second 3-stage fallback chain:
+     *  - Stage 1 (0s – 2.2s): Wi-Fi Direct Group (removeGroup -> createGroup -> 300ms x 6 poll)
+     *  - Stage 2 (Fallback up to 3.0s): LocalOnlyHotspot
+     *  - Stage 3 (Instant at ≤ 3.0s): Local Wi-Fi LAN IPv4 fallback so QR never hangs.
+     */
     fun startSenderHost(prefer5Ghz: Boolean) {
-        viewModelScope.launch {
+        senderHostJob?.cancel()
+        senderHostJob = viewModelScope.launch {
             val items = _queuedItems.value
             val prefs = app.preferencesStore.preferencesFlow.first()
-            val outDir = app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+            val outDir = withContext(Dispatchers.IO) {
+                app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+            }
             val deviceName = app.wifiDirectManager.getDeviceName()
+            val port = SocketTransferEngine.DEFAULT_PORT
+            val effective5Ghz = prefer5Ghz && app.wifiDirectManager.is5GhzSupported()
 
-            val payload = app.wifiDirectManager.startSenderHost(
-                port = SocketTransferEngine.DEFAULT_PORT,
-                prefer5Ghz = prefer5Ghz
-            )
+            // Start TCP Socket Server & local HTTP Server in parallel immediately on Dispatchers.IO
+            // so both ports are already open and accepting before the QR renders.
+            val tcpReadyJob = launch(Dispatchers.IO) {
+                app.socketTransferEngine.startSenderSocketListener(
+                    items = items,
+                    deviceName = deviceName,
+                    port = port,
+                    outputDir = outDir,
+                    onProgressNotification = { title, detail, pct ->
+                        TransferForegroundService.updateNotification(app, title, detail, pct)
+                    },
+                    onFinished = {
+                        TransferForegroundService.stopService(app)
+                    }
+                )
+            }
 
-            app.socketTransferEngine.startSenderServer(
-                items = items,
-                deviceName = deviceName,
-                qrPayload = payload,
-                outputDir = outDir,
-                onProgressNotification = { title, detail, pct ->
-                    TransferForegroundService.updateNotification(app, title, detail, pct)
-                },
-                onFinished = {
-                    TransferForegroundService.stopService(app)
+            launch(Dispatchers.IO) {
+                val initialIp = app.wifiDirectManager.getLocalIpv4Address() ?: "192.168.43.1"
+                app.localWebServer.start(
+                    mode = WebPortalMode.PC_DASHBOARD,
+                    ipAddress = initialIp,
+                    items = items,
+                    downloadDir = outDir,
+                    port = LocalWebServer.DEFAULT_HTTP_PORT
+                )
+            }
+
+            // Strict 3-second ceiling across Stage 1 (P2P) -> Stage 2 (Hotspot) -> Stage 3 (LAN fallback)
+            val negotiatedPayload = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(HARD_HOST_TIMEOUT_MS) {
+                    // Stage 1: Fast Wi-Fi Direct Group (0s – 2.2s)
+                    val p2pPayload = withTimeoutOrNull(STAGE1_P2P_TIMEOUT_MS) {
+                        app.wifiDirectManager.startWifiP2pGroup(
+                            port = port,
+                            prefer5Ghz = effective5Ghz
+                        )
+                    }
+                    if (p2pPayload != null) return@withTimeoutOrNull p2pPayload
+
+                    // Stage 2: LocalOnlyHotspot fallback (up to remaining time)
+                    withTimeoutOrNull(STAGE2_HOTSPOT_TIMEOUT_MS) {
+                        app.wifiDirectManager.startLocalOnlyHotspot(
+                            port = port,
+                            prefer5Ghz = effective5Ghz
+                        )
+                    }
                 }
+            }
+
+            // Stage 3: Instant LAN / Emulator Fallback at ≤ 3.0s
+            val finalPayload = negotiatedPayload ?: withContext(Dispatchers.IO) {
+                app.wifiDirectManager.buildLanFallbackPayload(
+                    port = port,
+                    prefer5Ghz = effective5Ghz
+                )
+            }
+
+            // Ensure socket listener state initialized before publishing QR payload
+            tcpReadyJob.join()
+
+            // Pre-render & cache QR ImageBitmap strictly on Dispatchers.Default so UI renders immediately
+            val qrColor = if (finalPayload.is5Ghz) QR_COLOR_5G else Color.BLACK
+            QrCodec.generateQrImageBitmapAsync(
+                content = QrCodec.encodePayload(finalPayload),
+                sizePx = 560,
+                foregroundColor = qrColor
             )
+
+            app.localWebServer.updateDisplayedHostIp(finalPayload.hostIp)
+            app.socketTransferEngine.publishSenderQrPayload(finalPayload)
         }
     }
 
     fun connectAndReceive(payload: QrConnectionPayload) {
         lastReceiverPayload = payload
+        senderHostJob?.cancel()
         viewModelScope.launch {
             val prefs = app.preferencesStore.preferencesFlow.first()
-            val outDir = app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+            val outDir = withContext(Dispatchers.IO) {
+                app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+            }
             val deviceName = app.wifiDirectManager.getDeviceName()
 
             // Step 1: Opening Wi-Fi...
@@ -183,10 +266,13 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun disconnectAndSummarize(): List<FileTransferProgress> {
+        senderHostJob?.cancel()
+        senderHostJob = null
         val received = app.socketTransferEngine.snapshotReceivedFiles()
         _sessionSummaryItems.value = received
         _queuedItems.value = emptyList()
         app.socketTransferEngine.cancelTransfer()
+        app.localWebServer.stop()
         app.wifiDirectManager.stopAll()
         TransferForegroundService.stopService(app)
         return received
@@ -197,8 +283,11 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopTransferSession() {
+        senderHostJob?.cancel()
+        senderHostJob = null
         _queuedItems.value = emptyList()
         app.socketTransferEngine.cancelTransfer()
+        app.localWebServer.stop()
         app.wifiDirectManager.stopAll()
         TransferForegroundService.stopService(app)
     }
@@ -206,8 +295,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun startWebPortal(mode: WebPortalMode, items: List<TransferItem>) {
         viewModelScope.launch {
             val prefs = app.preferencesStore.preferencesFlow.first()
-            val downloadDir = app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
-            val ip = app.wifiDirectManager.getLocalIpv4Address() ?: "192.168.43.1"
+            val downloadDir = withContext(Dispatchers.IO) {
+                app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+            }
+            val ip = withContext(Dispatchers.IO) {
+                app.wifiDirectManager.getLocalIpv4Address() ?: "192.168.43.1"
+            }
 
             app.localWebServer.start(
                 mode = mode,
@@ -243,7 +336,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             _isStartingShareHotspot.value = true
             try {
                 val prefs = app.preferencesStore.preferencesFlow.first()
-                val downloadDir = app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+                val downloadDir = withContext(Dispatchers.IO) {
+                    app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
+                }
                 val payload = app.wifiDirectManager.startSenderHost(
                     port = LocalWebServer.DEFAULT_HTTP_PORT,
                     prefer5Ghz = prefer5Ghz

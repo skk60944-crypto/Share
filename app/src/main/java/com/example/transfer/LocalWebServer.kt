@@ -120,6 +120,22 @@ class LocalWebServer(
         }
     }
 
+    fun updateDisplayedHostIp(ipAddress: String) {
+        if (ipAddress.isBlank()) return
+        _state.update { current ->
+            if (!current.isRunning) return@update current
+            val pathSuffix = when (current.mode) {
+                WebPortalMode.PC_DASHBOARD -> ""
+                WebPortalMode.KAIOS_BROWSER -> "/kaios"
+                WebPortalMode.SHARE_SELF_APK -> "/apk"
+            }
+            current.copy(
+                ipAddress = ipAddress,
+                url = "http://$ipAddress:${current.port}$pathSuffix"
+            )
+        }
+    }
+
     fun stop() {
         acceptJob?.cancel()
         acceptJob = null

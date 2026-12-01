@@ -20,12 +20,26 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.example.data.model.QrConnectionPayload
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import kotlin.coroutines.resume
 
 class WiFiDirectManager(private val context: Context) {
+
+    companion object {
+        private const val P2P_REMOVE_TIMEOUT_MS = 350L
+        private const val P2P_CREATE_TIMEOUT_MS = 1_100L
+        private const val P2P_GROUP_POLL_ATTEMPTS = 6
+        private const val P2P_GROUP_POLL_INTERVAL_MS = 300L
+        private const val STAGE1_P2P_BUDGET_MS = 2_200L
+        private const val STAGE2_HOTSPOT_BUDGET_MS = 800L
+        private const val TOTAL_HOST_TIMEOUT_MS = 3_000L
+    }
 
     private val wifiManager =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -35,6 +49,7 @@ class WiFiDirectManager(private val context: Context) {
         context.applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private var p2pChannel: WifiP2pManager.Channel? = null
 
+    @Volatile
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -109,60 +124,212 @@ class WiFiDirectManager(private val context: Context) {
     }
 
     /**
-     * Starts a LocalOnlyHotspot (preferred for high-speed QR pairing) or falls back to
-     * Wi-Fi Direct Group creation / current LAN Wi-Fi address when restricted by OEM/emulator.
+     * Fast 3-stage host startup with a hard 3-second ceiling:
+     * 1. Wi-Fi Direct Group (with removeGroup cleanup + 300ms x 6 polling)
+     * 2. LocalOnlyHotspot fallback
+     * 3. Instant local Wi-Fi LAN IPv4 fallback
      */
-    @SuppressLint("MissingPermission")
     suspend fun startSenderHost(
         port: Int,
         prefer5Ghz: Boolean
-    ): QrConnectionPayload {
+    ): QrConnectionPayload = withContext(Dispatchers.IO) {
         val effective5Ghz = prefer5Ghz && is5GhzSupported()
 
-        // 1. Attempt Android 8+ LocalOnlyHotspot
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (hasLocationPermission() || hasNearbyWifiPermission())) {
-            val hotspotPayload = tryStartLocalOnlyHotspot(port, effective5Ghz)
-            if (hotspotPayload != null) return hotspotPayload
+        val negotiated = withTimeoutOrNull(TOTAL_HOST_TIMEOUT_MS) {
+            // Stage 1: Fast Wi-Fi Direct Group
+            val p2p = withTimeoutOrNull(STAGE1_P2P_BUDGET_MS) {
+                startWifiP2pGroup(port = port, prefer5Ghz = effective5Ghz)
+            }
+            if (p2p != null) return@withTimeoutOrNull p2p
+
+            // Stage 2: LocalOnlyHotspot fallback
+            withTimeoutOrNull(STAGE2_HOTSPOT_BUDGET_MS) {
+                startLocalOnlyHotspot(port = port, prefer5Ghz = effective5Ghz)
+            }
         }
 
-        // 2. Attempt Wi-Fi Direct Group (WifiP2pManager)
-        val p2pPayload = tryStartWifiP2pGroup(port, effective5Ghz)
-        if (p2pPayload != null) return p2pPayload
+        // Stage 3: Instant LAN / Emulator fallback
+        negotiated ?: buildLanFallbackPayload(port = port, prefer5Ghz = effective5Ghz)
+    }
 
-        // 3. Fallback to active local Wi-Fi LAN IP
-        val lanIp = getLocalIpv4Address() ?: "192.168.43.1"
-        return QrConnectionPayload(
-            ssid = formatBandSsid("FlashShare", prefer5Ghz),
-            passphrase = "",
-            hostIp = lanIp,
-            port = port,
-            deviceName = getDeviceName(),
-            mode = "LAN",
-            is5Ghz = prefer5Ghz
-        )
+    /**
+     * Stage 1: Always removes any stale P2P group first, creates a fresh group with 5GHz/2.4GHz
+     * preference on Android 10+, then actively polls requestGroupInfo() every 300ms (up to 6 times)
+     * until networkName and passphrase are ready.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun startWifiP2pGroup(
+        port: Int,
+        prefer5Ghz: Boolean
+    ): QrConnectionPayload? = withContext(Dispatchers.IO) {
+        val manager = p2pManager ?: return@withContext null
+        if (!hasLocationPermission() && !hasNearbyWifiPermission()) return@withContext null
+
+        val effective5Ghz = prefer5Ghz && is5GhzSupported()
+        val channel = try {
+            p2pChannel ?: manager.initialize(context, Looper.getMainLooper(), null)
+                .also { p2pChannel = it }
+        } catch (_: Exception) {
+            return@withContext null
+        } ?: return@withContext null
+
+        // Always clear any stale P2P group first (ignoring errors if no group exists)
+        withTimeoutOrNull(P2P_REMOVE_TIMEOUT_MS) {
+            removeExistingP2pGroup(manager, channel)
+        }
+
+        // Trigger createGroup() with band preference on Android 10+
+        val created = withTimeoutOrNull(P2P_CREATE_TIMEOUT_MS) {
+            createFreshP2pGroup(manager, channel, effective5Ghz)
+        } ?: false
+        if (!created) return@withContext null
+
+        // Poll requestGroupInfo() every 300ms (up to 6 times) instead of waiting on system broadcasts
+        repeat(P2P_GROUP_POLL_ATTEMPTS) { attempt ->
+            val group = withTimeoutOrNull(250L) {
+                requestP2pGroupInfo(manager, channel)
+            }
+            val networkName = group?.networkName?.trim('"')
+            val passphrase = group?.passphrase
+            if (!networkName.isNullOrBlank() && !passphrase.isNullOrBlank()) {
+                val ip = getHotspotOrLanIpv4Address("192.168.49.1")
+                return@withContext QrConnectionPayload(
+                    ssid = networkName,
+                    passphrase = passphrase,
+                    hostIp = ip,
+                    port = port,
+                    deviceName = getDeviceName(),
+                    mode = "P2P",
+                    is5Ghz = effective5Ghz
+                )
+            }
+            if (attempt < P2P_GROUP_POLL_ATTEMPTS - 1) {
+                delay(P2P_GROUP_POLL_INTERVAL_MS)
+            }
+        }
+        null
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun tryStartLocalOnlyHotspot(
+    private suspend fun removeExistingP2pGroup(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel
+    ): Unit = suspendCancellableCoroutine { cont ->
+        try {
+            manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+
+                override fun onFailure(reason: Int) {
+                    // Ignore when no group currently exists
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            })
+        } catch (_: Exception) {
+            if (cont.isActive) cont.resume(Unit)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun createFreshP2pGroup(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        prefer5Ghz: Boolean
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        try {
+            val actionListener = object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(true)
+                }
+
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val band = if (prefer5Ghz && is5GhzSupported()) {
+                    WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+                } else {
+                    WifiP2pConfig.GROUP_OWNER_BAND_2GHZ
+                }
+                val bandLabel = if (prefer5Ghz && is5GhzSupported()) "5G" else "2G"
+                val suffix = (1000..9999).random()
+                val config = WifiP2pConfig.Builder()
+                    .setNetworkName("DIRECT-FS-$bandLabel-$suffix")
+                    .setPassphrase("FS${(100000..999999).random()}")
+                    .setGroupOperatingBand(band)
+                    .build()
+                manager.createGroup(channel, config, actionListener)
+            } else {
+                manager.createGroup(channel, actionListener)
+            }
+        } catch (_: SecurityException) {
+            if (cont.isActive) cont.resume(false)
+        } catch (_: IllegalStateException) {
+            if (cont.isActive) cont.resume(false)
+        } catch (_: Exception) {
+            if (cont.isActive) cont.resume(false)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestP2pGroupInfo(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel
+    ): WifiP2pGroup? = suspendCancellableCoroutine { cont ->
+        try {
+            manager.requestGroupInfo(channel) { group: WifiP2pGroup? ->
+                if (cont.isActive) cont.resume(group)
+            }
+        } catch (_: Exception) {
+            if (cont.isActive) cont.resume(null)
+        }
+    }
+
+    /**
+     * Stage 2: LocalOnlyHotspot fallback cleanly guarded against SecurityException / IllegalStateException
+     * and safe across API 26–35 (using getWifiSsid only on API 33+ and deprecated ssid on API 30–32).
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun startLocalOnlyHotspot(
         port: Int,
         prefer5Ghz: Boolean
     ): QrConnectionPayload? = suspendCancellableCoroutine { cont ->
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            (!hasLocationPermission() && !hasNearbyWifiPermission())
+        ) {
             cont.resume(null)
             return@suspendCancellableCoroutine
         }
+
+        val effective5Ghz = prefer5Ghz && is5GhzSupported()
         try {
             stopHotspotOnly()
             wifiManager.startLocalOnlyHotspot(
                 object : WifiManager.LocalOnlyHotspotCallback() {
                     override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
+                        if (!cont.isActive) {
+                            try {
+                                reservation?.close()
+                            } catch (_: Exception) {
+                            }
+                            return
+                        }
                         hotspotReservation = reservation
-                        var ssid = formatBandSsid("FlashShare", prefer5Ghz)
+                        var ssid = formatBandSsid("FlashShare", effective5Ghz)
                         var pass = ""
                         if (reservation != null) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 val softAp = reservation.softApConfiguration
                                 ssid = softAp.wifiSsid?.toString()?.trim('"')?.ifBlank { ssid } ?: ssid
+                                pass = softAp.passphrase ?: ""
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val softAp = reservation.softApConfiguration
+                                @Suppress("DEPRECATION")
+                                val legacySsid = softAp.ssid
+                                ssid = legacySsid?.trim('"')?.ifBlank { ssid } ?: ssid
                                 pass = softAp.passphrase ?: ""
                             } else {
                                 @Suppress("DEPRECATION")
@@ -181,7 +348,7 @@ class WiFiDirectManager(private val context: Context) {
                                     port = port,
                                     deviceName = getDeviceName(),
                                     mode = "HOTSPOT",
-                                    is5Ghz = prefer5Ghz
+                                    is5Ghz = effective5Ghz
                                 )
                             )
                         }
@@ -197,72 +364,37 @@ class WiFiDirectManager(private val context: Context) {
                 },
                 Handler(Looper.getMainLooper())
             )
+            cont.invokeOnCancellation {
+                stopHotspotOnly()
+            }
+        } catch (_: SecurityException) {
+            if (cont.isActive) cont.resume(null)
+        } catch (_: IllegalStateException) {
+            if (cont.isActive) cont.resume(null)
         } catch (_: Exception) {
             if (cont.isActive) cont.resume(null)
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun tryStartWifiP2pGroup(
+    /**
+     * Stage 3: Instant LAN / Emulator Fallback — immediately returns a valid scannable payload
+     * bound to the current local Wi-Fi IPv4 address (or standard hotspot/local fallback host IP).
+     */
+    fun buildLanFallbackPayload(
         port: Int,
         prefer5Ghz: Boolean
-    ): QrConnectionPayload? = suspendCancellableCoroutine { cont ->
-        val manager = p2pManager
-        if (manager == null) {
-            cont.resume(null)
-            return@suspendCancellableCoroutine
-        }
-        try {
-            val channel = p2pChannel ?: manager.initialize(context, Looper.getMainLooper(), null)
-                .also { p2pChannel = it }
-
-            val actionListener = object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    manager.requestGroupInfo(channel) { group: WifiP2pGroup? ->
-                        if (group != null && cont.isActive) {
-                            val ip = getHotspotOrLanIpv4Address("192.168.49.1")
-                            cont.resume(
-                                QrConnectionPayload(
-                                    ssid = group.networkName ?: formatBandSsid("DIRECT-FS", prefer5Ghz),
-                                    passphrase = group.passphrase ?: "",
-                                    hostIp = ip,
-                                    port = port,
-                                    deviceName = getDeviceName(),
-                                    mode = "P2P",
-                                    is5Ghz = prefer5Ghz
-                                )
-                            )
-                        } else if (cont.isActive) {
-                            cont.resume(null)
-                        }
-                    }
-                }
-
-                override fun onFailure(reason: Int) {
-                    if (cont.isActive) cont.resume(null)
-                }
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val band = if (prefer5Ghz && is5GhzSupported()) {
-                    WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
-                } else {
-                    WifiP2pConfig.GROUP_OWNER_BAND_2GHZ
-                }
-                val bandLabel = if (prefer5Ghz) "5G" else "2G"
-                val suffix = (1000..9999).random()
-                val config = WifiP2pConfig.Builder()
-                    .setNetworkName("DIRECT-FS-$bandLabel-$suffix")
-                    .setPassphrase("FS${(100000..999999).random()}")
-                    .setGroupOperatingBand(band)
-                    .build()
-                manager.createGroup(channel, config, actionListener)
-            } else {
-                manager.createGroup(channel, actionListener)
-            }
-        } catch (_: Exception) {
-            if (cont.isActive) cont.resume(null)
-        }
+    ): QrConnectionPayload {
+        val lanIp = getLocalIpv4Address() ?: "192.168.43.1"
+        val effective5Ghz = prefer5Ghz && is5GhzSupported()
+        return QrConnectionPayload(
+            ssid = formatBandSsid("FlashShare", effective5Ghz),
+            passphrase = "",
+            hostIp = lanIp,
+            port = port,
+            deviceName = getDeviceName(),
+            mode = "LAN",
+            is5Ghz = effective5Ghz
+        )
     }
 
     suspend fun connectToSenderNetwork(payload: QrConnectionPayload): Boolean {
@@ -331,9 +463,11 @@ class WiFiDirectManager(private val context: Context) {
     }
 
     private fun stopHotspotOnly() {
-        try {
-            hotspotReservation?.close()
-        } catch (_: Exception) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                hotspotReservation?.close()
+            } catch (_: Exception) {
+            }
         }
         hotspotReservation = null
     }

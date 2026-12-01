@@ -14,13 +14,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,13 +32,16 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -50,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,7 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -89,11 +93,11 @@ fun ConnectQrScreen(
     var pending5GhzEnable by remember { mutableStateOf(false) }
     var radarRefreshKey by remember { mutableIntStateOf(0) }
 
-    val active5Ghz = (sessionState.qrPayload?.is5Ghz ?: (prefer5Ghz && supports5Ghz))
+    val active5Ghz = sessionState.qrPayload?.is5Ghz ?: (prefer5Ghz && supports5Ghz)
 
     // Start hosting hotspot + TCP socket immediately on launch
     LaunchedEffect(Unit) {
-        if (sessionState.phase == ConnectionPhase.IDLE) {
+        if (sessionState.phase == ConnectionPhase.IDLE || sessionState.phase == ConnectionPhase.ERROR) {
             onStartHost(prefer5Ghz && supports5Ghz)
         }
     }
@@ -112,18 +116,30 @@ fun ConnectQrScreen(
 
     // Black QR code for 2G mode, Emerald Green (#00894D) QR code for 5G High-speed Mode
     val qrForegroundColor = if (active5Ghz) 0xFF00894D.toInt() else android.graphics.Color.BLACK
-    val qrBitmap = remember(sessionState.qrPayload, qrForegroundColor) {
-        sessionState.qrPayload?.let { payload ->
-            QrCodec.generateQrBitmap(
-                content = QrCodec.encodePayload(payload),
-                sizePx = 560,
-                foregroundColor = qrForegroundColor
-            )
+    val qrContent = remember(sessionState.qrPayload) {
+        sessionState.qrPayload?.let { QrCodec.encodePayload(it) }
+    }
+    val cachedQr = remember(qrContent, qrForegroundColor) {
+        qrContent?.let { QrCodec.getCachedQrImageBitmap(it, 560, qrForegroundColor) }
+    }
+    val qrImageBitmap by produceState<ImageBitmap?>(
+        initialValue = cachedQr,
+        key1 = qrContent,
+        key2 = qrForegroundColor
+    ) {
+        value = if (qrContent == null) {
+            null
+        } else {
+            QrCodec.getCachedQrImageBitmap(qrContent, 560, qrForegroundColor)
+                ?: QrCodec.generateQrImageBitmapAsync(qrContent, 560, qrForegroundColor)
         }
     }
 
-    val displayedSsid = remember(sessionState.qrPayload, active5Ghz) {
-        val raw = sessionState.qrPayload?.ssid.orEmpty()
+    val payload = sessionState.qrPayload
+    val isLanFallback = payload?.mode == "LAN"
+
+    val displayedSsid = remember(payload, active5Ghz) {
+        val raw = payload?.ssid.orEmpty()
         val bandTag = if (active5Ghz) "-5G-" else "-2G-"
         when {
             raw.isBlank() -> "FlashShare${bandTag}Starting..."
@@ -190,12 +206,12 @@ fun ConnectQrScreen(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(horizontal = 28.dp)
+                modifier = Modifier.padding(horizontal = 24.dp)
             ) {
                 // Avatar node floating above QR card
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
+                        .size(54.dp)
                         .shadow(8.dp, CircleShape)
                         .clip(CircleShape)
                         .background(if (active5Ghz) EmeraldBright else EmeraldPrimary)
@@ -206,11 +222,11 @@ fun ConnectQrScreen(
                         imageVector = Icons.Default.Person,
                         contentDescription = "Your device avatar",
                         tint = Color.White,
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(28.dp)
                     )
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
 
                 // White Rounded QR Card with Top Overlapping Green ⇄ Badge
                 Box(contentAlignment = Alignment.TopCenter) {
@@ -226,17 +242,17 @@ fun ConnectQrScreen(
                             modifier = Modifier.padding(top = 34.dp, start = 20.dp, end = 20.dp, bottom = 18.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            if (qrBitmap != null) {
+                            if (qrImageBitmap != null) {
                                 Image(
-                                    bitmap = qrBitmap.asImageBitmap(),
+                                    bitmap = qrImageBitmap!!,
                                     contentDescription = "Sender Wi-Fi QR Code",
                                     modifier = Modifier
-                                        .size(216.dp)
+                                        .size(214.dp)
                                         .testTag("sender_qr_image")
                                 )
                             } else {
                                 Box(
-                                    modifier = Modifier.size(216.dp),
+                                    modifier = Modifier.size(214.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     CircularProgressIndicator(color = EmeraldPrimary)
@@ -259,7 +275,6 @@ fun ConnectQrScreen(
                                 )
                             }
 
-                            val payload = sessionState.qrPayload
                             if (payload != null) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
@@ -292,21 +307,78 @@ fun ConnectQrScreen(
                     }
                 }
 
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(14.dp))
 
                 Text(
-                    text = stringResource(R.string.waiting_for_receiver),
+                    text = if (payload == null) "Starting direct Wi-Fi..." else stringResource(R.string.waiting_for_receiver),
                     style = MaterialTheme.typography.titleMedium,
                     color = EmeraldGlow,
                     fontWeight = FontWeight.SemiBold
                 )
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Scan this QR code with RECEIVE on the other phone. Press Back to browse files while waiting.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
+
+                if (isLanFallback) {
+                    // Stage 3 subtle status note + Retry Hotspot button
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = EmeraldContainerDark.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .testTag("lan_fallback_status_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Wifi,
+                                contentDescription = null,
+                                tint = EmeraldGlow,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Local Wi-Fi Mode — connect both phones to the same Wi-Fi",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    radarRefreshKey++
+                                    onStartHost(active5Ghz)
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .testTag("retry_hotspot_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = EmeraldGlow,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Retry Hotspot",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldGlow,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Scan this QR code with RECEIVE on the other phone. Press Back to browse files while waiting.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
 

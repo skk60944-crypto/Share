@@ -2,6 +2,9 @@ package com.example.transfer
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.example.data.model.QrConnectionPayload
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -12,9 +15,16 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 object QrCodec {
+
+    private val qrImageCache = LruCache<String, ImageBitmap>(16)
+
+    private fun cacheKey(content: String, sizePx: Int, foregroundColor: Int): String =
+        "$sizePx|$foregroundColor|$content"
 
     fun encodePayload(payload: QrConnectionPayload): String {
         return JSONObject().apply {
@@ -61,6 +71,34 @@ object QrCodec {
             )
         } catch (_: Exception) {
             null
+        }
+    }
+
+    /**
+     * O(1) memory-only cache lookup safe to call directly during Compose composition.
+     */
+    fun getCachedQrImageBitmap(
+        content: String,
+        sizePx: Int = 560,
+        foregroundColor: Int = Color.BLACK
+    ): ImageBitmap? = qrImageCache.get(cacheKey(content, sizePx, foregroundColor))
+
+    /**
+     * Generates and caches the ZXing QR ImageBitmap strictly on Dispatchers.Default,
+     * keyed by payload + size + foreground color (black for 2G, emerald #00894D for 5G).
+     */
+    suspend fun generateQrImageBitmapAsync(
+        content: String,
+        sizePx: Int = 560,
+        foregroundColor: Int = Color.BLACK
+    ): ImageBitmap {
+        val key = cacheKey(content, sizePx, foregroundColor)
+        qrImageCache.get(key)?.let { return it }
+        return withContext(Dispatchers.Default) {
+            qrImageCache.get(key)?.let { return@withContext it }
+            val imageBitmap = generateQrBitmap(content, sizePx, foregroundColor).asImageBitmap()
+            qrImageCache.put(key, imageBitmap)
+            imageBitmap
         }
     }
 
