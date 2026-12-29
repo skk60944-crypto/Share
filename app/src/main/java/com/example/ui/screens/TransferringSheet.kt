@@ -185,7 +185,11 @@ fun TransferringSheet(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = FormatUtils.formatSpeed(sessionState.speedBytesPerSec),
+                        text = if (sessionState.speedBytesPerSec > 0L) {
+                            "${FormatUtils.formatSpeed(sessionState.speedBytesPerSec)}  •  ${FormatUtils.formatMbps(sessionState.speedBytesPerSec)}"
+                        } else {
+                            FormatUtils.formatSpeed(sessionState.speedBytesPerSec)
+                        },
                         fontFamily = JetBrainsMonoFontFamily,
                         style = MaterialTheme.typography.titleMedium,
                         color = Color.White,

@@ -18,6 +18,7 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.example.data.model.QrConnectionPayload
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,8 @@ class WiFiDirectManager(private val context: Context) {
 
     private val wifiManager =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val powerManager =
+        context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val p2pManager: WifiP2pManager? =
@@ -52,6 +55,65 @@ class WiFiDirectManager(private val context: Context) {
     @Volatile
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val lockGuard = Any()
+    private var wifiHighPerfLock: WifiManager.WifiLock? = null
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+
+    fun acquireHighPerfLocks() {
+        synchronized(lockGuard) {
+            try {
+                if (wifiHighPerfLock == null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiHighPerfLock = wifiManager.createWifiLock(mode, "FlashShare::HighSpeedWifiLock").apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiHighPerfLock?.isHeld == false) {
+                    wifiHighPerfLock?.acquire()
+                }
+            } catch (_: Exception) {
+            }
+
+            try {
+                if (cpuWakeLock == null) {
+                    cpuWakeLock = powerManager.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "FlashShare::HighSpeedWakeLock"
+                    ).apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (cpuWakeLock?.isHeld == false) {
+                    // Safety ceiling of 30 minutes to prevent permanent wake-lock leaks
+                    cpuWakeLock?.acquire(30 * 60 * 1000L)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun releaseHighPerfLocks() {
+        synchronized(lockGuard) {
+            try {
+                if (wifiHighPerfLock?.isHeld == true) {
+                    wifiHighPerfLock?.release()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                if (cpuWakeLock?.isHeld == true) {
+                    cpuWakeLock?.release()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun isWifiEnabled(): Boolean = try {
         wifiManager.isWifiEnabled
@@ -421,6 +483,7 @@ class WiFiDirectManager(private val context: Context) {
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         connectivityManager.bindProcessToNetwork(network)
+                        acquireHighPerfLocks()
                         if (cont.isActive) cont.resume(true)
                     }
 
@@ -450,6 +513,7 @@ class WiFiDirectManager(private val context: Context) {
     }
 
     fun stopAll() {
+        releaseHighPerfLocks()
         stopHotspotOnly()
         try {
             val manager = p2pManager

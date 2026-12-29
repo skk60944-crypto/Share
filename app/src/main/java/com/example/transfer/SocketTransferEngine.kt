@@ -36,7 +36,9 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
-import java.io.RandomAccessFile
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -52,7 +54,13 @@ class SocketTransferEngine(
     companion object {
         const val DEFAULT_PORT = 8988
         private const val PROTOCOL_MAGIC = "FSH2"
-        private const val CHUNK_SIZE = 128 * 1024
+        private const val CHUNK_SIZE = 1024 * 1024           // 1 MB chunks (8x fewer headers/locks/syscalls)
+        private const val STREAM_BUFFER_SIZE = 1024 * 1024   // 1 MB socket stream buffer
+        private const val FILE_BUFFER_SIZE = 2 * 1024 * 1024 // 2 MB disk write buffer
+        private const val SOCKET_BUFFER_SIZE = 4 * 1024 * 1024 // 4 MB SO_RCVBUF / SO_SNDBUF for TCP window scaling
+        private const val IPTOS_THROUGHPUT = 0x08
+        private const val PROGRESS_UPDATE_INTERVAL_MS = 200L
+        private const val NOTIFICATION_UPDATE_INTERVAL_MS = 500L
 
         private const val MSG_FILE_START: Int = 1
         private const val MSG_FILE_RESUME_OFFSET: Int = 2
@@ -71,12 +79,16 @@ class SocketTransferEngine(
         val packageName: String?,
         val partFile: File,
         val finalFile: File,
-        val raf: RandomAccessFile,
+        val out: BufferedOutputStream,
         val crc: CRC32,
         var receivedBytes: Long,
         val resumeOffset: Long,
         val startMs: Long,
-        var lastReportMs: Long
+        var lastReportMs: Long,
+        var lastNotificationMs: Long,
+        var lastWindowBytes: Long,
+        var lastWindowMs: Long,
+        var smoothedSpeedBps: Long
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -249,6 +261,8 @@ class SocketTransferEngine(
             try {
                 val ss = ServerSocket().apply {
                     reuseAddress = true
+                    // Set large receive buffer BEFORE bind/accept so TCP Window Scaling advertises it in SYN
+                    receiveBufferSize = SOCKET_BUFFER_SIZE
                     bind(InetSocketAddress(port))
                     soTimeout = 0
                 }
@@ -365,8 +379,12 @@ class SocketTransferEngine(
                 if (sessionGeneration.get() != generation) return@launch
                 clientSocket = socket
                 socket.tcpNoDelay = true
-                socket.receiveBufferSize = 256 * 1024
-                socket.sendBufferSize = 256 * 1024
+                socket.receiveBufferSize = SOCKET_BUFFER_SIZE
+                socket.sendBufferSize = SOCKET_BUFFER_SIZE
+                try {
+                    socket.trafficClass = IPTOS_THROUGHPUT
+                } catch (_: Exception) {
+                }
                 socket.connect(InetSocketAddress(payload.hostIp, payload.port), 15_000)
 
                 runFullDuplexSession(
@@ -411,11 +429,15 @@ class SocketTransferEngine(
         onProgressNotification: (title: String, detail: String, progressPct: Int) -> Unit
     ) {
         socket.tcpNoDelay = true
-        socket.receiveBufferSize = 256 * 1024
-        socket.sendBufferSize = 256 * 1024
+        socket.receiveBufferSize = SOCKET_BUFFER_SIZE
+        socket.sendBufferSize = SOCKET_BUFFER_SIZE
+        try {
+            socket.trafficClass = IPTOS_THROUGHPUT
+        } catch (_: Exception) {
+        }
 
-        val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
-        val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 256 * 1024))
+        val input = DataInputStream(BufferedInputStream(socket.getInputStream(), STREAM_BUFFER_SIZE))
+        val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), STREAM_BUFFER_SIZE))
         activeOutput = output
 
         val peerName = if (isHost) {
@@ -494,10 +516,10 @@ class SocketTransferEngine(
             }
         }
 
-        // Reader loop on current coroutine
+        // Reader loop on current coroutine with a single reused buffer (zero GC thrashing)
         val incomingContexts = HashMap<String, IncomingFileContext>()
+        var chunkReadBuffer = ByteArray(CHUNK_SIZE)
         var sessionBytesReceived = 0L
-        var sessionReceiveStartMs = System.currentTimeMillis()
 
         try {
             while (scope.isActive && !socket.isClosed) {
@@ -527,9 +549,11 @@ class SocketTransferEngine(
                             0L
                         }
 
-                        if (sessionBytesReceived == 0L) sessionReceiveStartMs = System.currentTimeMillis()
-                        val raf = RandomAccessFile(partFile, "rw")
-                        raf.seek(resumeOffset)
+                        val nowMs = System.currentTimeMillis()
+                        val bufferedOut = BufferedOutputStream(
+                            FileOutputStream(partFile, resumeOffset > 0L),
+                            FILE_BUFFER_SIZE
+                        )
 
                         val ctx = IncomingFileContext(
                             itemId = itemId,
@@ -539,12 +563,16 @@ class SocketTransferEngine(
                             packageName = pkgName,
                             partFile = partFile,
                             finalFile = finalFile,
-                            raf = raf,
+                            out = bufferedOut,
                             crc = CRC32(),
                             receivedBytes = resumeOffset,
                             resumeOffset = resumeOffset,
-                            startMs = System.currentTimeMillis(),
-                            lastReportMs = System.currentTimeMillis()
+                            startMs = nowMs,
+                            lastReportMs = nowMs,
+                            lastNotificationMs = 0L,
+                            lastWindowBytes = resumeOffset,
+                            lastWindowMs = nowMs,
+                            smoothedSpeedBps = _sessionState.value.speedBytesPerSec
                         )
                         incomingContexts[itemId] = ctx
 
@@ -583,21 +611,33 @@ class SocketTransferEngine(
                     MSG_FILE_CHUNK -> {
                         val itemId = input.readUTF()
                         val len = input.readInt()
-                        val buf = ByteArray(len)
-                        input.readFully(buf)
+                        if (len > chunkReadBuffer.size) {
+                            chunkReadBuffer = ByteArray(len)
+                        }
+                        input.readFully(chunkReadBuffer, 0, len)
 
                         val ctx = incomingContexts[itemId]
                         if (ctx != null) {
-                            ctx.raf.write(buf, 0, len)
-                            ctx.crc.update(buf, 0, len)
+                            ctx.out.write(chunkReadBuffer, 0, len)
+                            ctx.crc.update(chunkReadBuffer, 0, len)
                             ctx.receivedBytes += len
                             sessionBytesReceived += len
 
                             val now = System.currentTimeMillis()
-                            if (now - ctx.lastReportMs >= 180L || ctx.receivedBytes >= ctx.totalBytes) {
+                            if (now - ctx.lastReportMs >= PROGRESS_UPDATE_INTERVAL_MS || ctx.receivedBytes >= ctx.totalBytes) {
+                                val deltaMs = (now - ctx.lastWindowMs).coerceAtLeast(1L)
+                                val deltaBytes = (ctx.receivedBytes - ctx.lastWindowBytes).coerceAtLeast(0L)
+                                val instantSpeed = (deltaBytes * 1000L) / deltaMs
+                                val speed = if (ctx.smoothedSpeedBps <= 0L) {
+                                    instantSpeed
+                                } else {
+                                    ((instantSpeed * 7L) + (ctx.smoothedSpeedBps * 3L)) / 10L
+                                }
+                                ctx.smoothedSpeedBps = speed
                                 ctx.lastReportMs = now
-                                val elapsedSec = ((now - sessionReceiveStartMs).coerceAtLeast(1L)) / 1000.0
-                                val speed = (sessionBytesReceived / elapsedSec).toLong()
+                                ctx.lastWindowMs = now
+                                ctx.lastWindowBytes = ctx.receivedBytes
+
                                 val status = if (pausedItems.contains(itemId)) {
                                     FileTransferStatus.PAUSED
                                 } else {
@@ -611,10 +651,13 @@ class SocketTransferEngine(
                                     resumedFrom = ctx.resumeOffset,
                                     speedBps = speed
                                 )
-                                val pct = if (ctx.totalBytes > 0L) {
-                                    ((ctx.receivedBytes * 100L) / ctx.totalBytes).toInt()
-                                } else 100
-                                onProgressNotification("Receiving from $peerName", "${ctx.fileName} ($pct%)", pct)
+                                if (now - ctx.lastNotificationMs >= NOTIFICATION_UPDATE_INTERVAL_MS || ctx.receivedBytes >= ctx.totalBytes) {
+                                    ctx.lastNotificationMs = now
+                                    val pct = if (ctx.totalBytes > 0L) {
+                                        ((ctx.receivedBytes * 100L) / ctx.totalBytes).toInt()
+                                    } else 100
+                                    onProgressNotification("Receiving from $peerName", "${ctx.fileName} ($pct%)", pct)
+                                }
                             }
                         }
                     }
@@ -625,21 +668,17 @@ class SocketTransferEngine(
                         val ctx = incomingContexts.remove(itemId)
                         if (ctx != null) {
                             try {
-                                ctx.raf.close()
+                                ctx.out.flush()
+                                ctx.out.close()
                             } catch (_: Exception) {
                             }
                             val integrityOk = (senderCrc == ctx.crc.value) && ctx.receivedBytes == ctx.totalBytes
                             if (integrityOk) {
                                 if (ctx.finalFile.exists()) ctx.finalFile.delete()
                                 ctx.partFile.renameTo(ctx.finalFile)
-                                MediaScannerConnection.scanFile(
-                                    context,
-                                    arrayOf(ctx.finalFile.absolutePath),
-                                    null,
-                                    null
-                                )
                             }
 
+                            // Send ACK immediately so the sender does not stall waiting for MediaStore/DB writes
                             writerMutex.withLock {
                                 output.writeByte(MSG_FILE_ACK)
                                 output.writeUTF(itemId)
@@ -660,18 +699,32 @@ class SocketTransferEngine(
                                 savedPath = if (integrityOk) ctx.finalFile.absolutePath else null
                             )
 
-                            historyRepository.recordTransfer(
-                                TransferHistoryEntity(
-                                    fileName = ctx.finalFile.name,
-                                    filePath = ctx.finalFile.absolutePath,
-                                    fileSizeBytes = ctx.totalBytes,
-                                    category = ctx.category.name,
-                                    direction = "RECEIVED",
-                                    speedBytesPerSec = fileSpeed,
-                                    peerName = peerName,
-                                    status = if (integrityOk) "COMPLETED" else "FAILED"
+                            val finalFilePath = ctx.finalFile.absolutePath
+                            val finalFileName = ctx.finalFile.name
+                            val categoryName = ctx.category.name
+                            val totalBytes = ctx.totalBytes
+                            scope.launch {
+                                if (integrityOk) {
+                                    MediaScannerConnection.scanFile(
+                                        context,
+                                        arrayOf(finalFilePath),
+                                        null,
+                                        null
+                                    )
+                                }
+                                historyRepository.recordTransfer(
+                                    TransferHistoryEntity(
+                                        fileName = finalFileName,
+                                        filePath = finalFilePath,
+                                        fileSizeBytes = totalBytes,
+                                        category = categoryName,
+                                        direction = "RECEIVED",
+                                        speedBytesPerSec = fileSpeed,
+                                        peerName = peerName,
+                                        status = if (integrityOk) "COMPLETED" else "FAILED"
+                                    )
                                 )
-                            )
+                            }
 
                             _sessionState.update { s ->
                                 val stillActive = s.files.any {
@@ -718,7 +771,8 @@ class SocketTransferEngine(
             writerJob.cancel()
             incomingContexts.values.forEach {
                 try {
-                    it.raf.close()
+                    it.out.flush()
+                    it.out.close()
                 } catch (_: Exception) {
                 }
             }
@@ -781,84 +835,85 @@ class SocketTransferEngine(
         var sentInThisFile = 0L
         val fileStartMs = System.currentTimeMillis()
         var lastReportMs = fileStartMs
+        var lastNotificationMs = 0L
+        var lastWindowBytes = resumeOffset
+        var lastWindowMs = fileStartMs
+        var smoothedSpeedBps = _sessionState.value.speedBytesPerSec
 
-        if (sourceFile != null && sourceFile.exists()) {
-            RandomAccessFile(sourceFile, "r").use { raf ->
-                raf.seek(resumeOffset)
-                val buffer = ByteArray(CHUNK_SIZE)
-                while (scope.isActive && fileSent < actualSize) {
-                    while (pausedItems.contains(item.id) && scope.isActive) {
-                        delay(150L)
-                    }
-                    val toRead = minOf(buffer.size.toLong(), actualSize - fileSent).toInt()
-                    val read = raf.read(buffer, 0, toRead)
-                    if (read <= 0) break
-
-                    writerMutex.withLock {
-                        output.writeByte(MSG_FILE_CHUNK)
-                        output.writeUTF(item.id)
-                        output.writeInt(read)
-                        output.write(buffer, 0, read)
-                        output.flush()
-                    }
-                    crc.update(buffer, 0, read)
-                    fileSent += read
-                    sentInThisFile += read
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastReportMs >= 180L || fileSent >= actualSize) {
-                        lastReportMs = now
-                        val elapsedSec = ((now - sessionStartMs).coerceAtLeast(1L)) / 1000.0
-                        val speed = ((priorSessionBytes + sentInThisFile) / elapsedSec).toLong()
-                        updateFileProgress(
-                            itemId = item.id,
-                            transferred = fileSent,
-                            total = actualSize,
-                            status = FileTransferStatus.TRANSFERRING,
-                            resumedFrom = resumeOffset,
-                            speedBps = speed
-                        )
-                        val pct = (_sessionState.value.overallProgress * 100).toInt()
-                        onProgressNotification("Sending to $peerName", "$fileName ($pct%)", pct)
-                    }
+        val streamSource: InputStream? = when {
+            sourceFile != null && sourceFile.exists() -> {
+                FileInputStream(sourceFile).also { fis ->
+                    if (resumeOffset > 0L) fis.channel.position(resumeOffset)
                 }
             }
-        } else if (item.uri != null) {
-            context.contentResolver.openInputStream(item.uri)?.use { stream ->
-                if (resumeOffset > 0L) stream.skip(resumeOffset)
-                val buffer = ByteArray(CHUNK_SIZE)
-                while (scope.isActive && fileSent < actualSize) {
+            item.uri != null -> {
+                context.contentResolver.openInputStream(item.uri)?.also { s ->
+                    if (resumeOffset > 0L) skipFully(s, resumeOffset)
+                }
+            }
+            else -> null
+        }
+
+        streamSource?.use { rawStream ->
+            val bufferedIn = BufferedInputStream(rawStream, STREAM_BUFFER_SIZE)
+            val buffer = ByteArray(CHUNK_SIZE)
+            while (scope.isActive && fileSent < actualSize) {
+                if (pausedItems.contains(item.id)) {
+                    writerMutex.withLock { output.flush() }
                     while (pausedItems.contains(item.id) && scope.isActive) {
                         delay(150L)
                     }
-                    val toRead = minOf(buffer.size.toLong(), actualSize - fileSent).toInt()
-                    val read = stream.read(buffer, 0, toRead)
+                    lastWindowMs = System.currentTimeMillis()
+                    lastWindowBytes = fileSent
+                }
+
+                // Fill up to CHUNK_SIZE (1 MB) in case ContentResolver returns smaller slices
+                val targetBytes = minOf(buffer.size.toLong(), actualSize - fileSent).toInt()
+                var filled = 0
+                while (filled < targetBytes) {
+                    val read = bufferedIn.read(buffer, filled, targetBytes - filled)
                     if (read <= 0) break
+                    filled += read
+                }
+                if (filled <= 0) break
 
-                    writerMutex.withLock {
-                        output.writeByte(MSG_FILE_CHUNK)
-                        output.writeUTF(item.id)
-                        output.writeInt(read)
-                        output.write(buffer, 0, read)
-                        output.flush()
+                // Stream continuously through the 1 MB BufferedOutputStream WITHOUT flushing every chunk
+                writerMutex.withLock {
+                    output.writeByte(MSG_FILE_CHUNK)
+                    output.writeUTF(item.id)
+                    output.writeInt(filled)
+                    output.write(buffer, 0, filled)
+                }
+                crc.update(buffer, 0, filled)
+                fileSent += filled
+                sentInThisFile += filled
+
+                val now = System.currentTimeMillis()
+                if (now - lastReportMs >= PROGRESS_UPDATE_INTERVAL_MS || fileSent >= actualSize) {
+                    val deltaMs = (now - lastWindowMs).coerceAtLeast(1L)
+                    val deltaBytes = (fileSent - lastWindowBytes).coerceAtLeast(0L)
+                    val instantSpeed = (deltaBytes * 1000L) / deltaMs
+                    smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
+                        instantSpeed
+                    } else {
+                        ((instantSpeed * 7L) + (smoothedSpeedBps * 3L)) / 10L
                     }
-                    crc.update(buffer, 0, read)
-                    fileSent += read
-                    sentInThisFile += read
+                    lastReportMs = now
+                    lastWindowMs = now
+                    lastWindowBytes = fileSent
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastReportMs >= 180L || fileSent >= actualSize) {
-                        lastReportMs = now
-                        val elapsedSec = ((now - sessionStartMs).coerceAtLeast(1L)) / 1000.0
-                        val speed = ((priorSessionBytes + sentInThisFile) / elapsedSec).toLong()
-                        updateFileProgress(
-                            itemId = item.id,
-                            transferred = fileSent,
-                            total = actualSize,
-                            status = FileTransferStatus.TRANSFERRING,
-                            resumedFrom = resumeOffset,
-                            speedBps = speed
-                        )
+                    updateFileProgress(
+                        itemId = item.id,
+                        transferred = fileSent,
+                        total = actualSize,
+                        status = FileTransferStatus.TRANSFERRING,
+                        resumedFrom = resumeOffset,
+                        speedBps = smoothedSpeedBps
+                    )
+                    if (now - lastNotificationMs >= NOTIFICATION_UPDATE_INTERVAL_MS || fileSent >= actualSize) {
+                        lastNotificationMs = now
+                        val pct = (_sessionState.value.overallProgress * 100).toInt()
+                        onProgressNotification("Sending to $peerName", "$fileName ($pct%)", pct)
                     }
                 }
             }
@@ -885,19 +940,38 @@ class SocketTransferEngine(
             resumedFrom = resumeOffset
         )
 
-        historyRepository.recordTransfer(
-            TransferHistoryEntity(
-                fileName = fileName,
-                filePath = sourceFile?.absolutePath ?: item.path,
-                fileSizeBytes = actualSize,
-                category = item.category.name,
-                direction = "SENT",
-                speedBytesPerSec = fileSpeed,
-                peerName = peerName,
-                status = if (completed) "COMPLETED" else "FAILED"
+        val recordPath = sourceFile?.absolutePath ?: item.path
+        val categoryName = item.category.name
+        scope.launch {
+            historyRepository.recordTransfer(
+                TransferHistoryEntity(
+                    fileName = fileName,
+                    filePath = recordPath,
+                    fileSizeBytes = actualSize,
+                    category = categoryName,
+                    direction = "SENT",
+                    speedBytesPerSec = fileSpeed,
+                    peerName = peerName,
+                    status = if (completed) "COMPLETED" else "FAILED"
+                )
             )
-        )
+        }
         return sentInThisFile
+    }
+
+    private fun skipFully(stream: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val scratch = ByteArray(16 * 1024)
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val read = stream.read(scratch, 0, minOf(scratch.size.toLong(), remaining).toInt())
+                if (read <= 0) break
+                remaining -= read
+            }
+        }
     }
 
     fun setMinimized(minimized: Boolean) {

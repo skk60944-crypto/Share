@@ -47,6 +47,10 @@ class LocalWebServer(
 ) {
     companion object {
         const val DEFAULT_HTTP_PORT = 8080
+        private const val SOCKET_BUFFER_SIZE = 2 * 1024 * 1024 // 2 MB SO_RCVBUF / SO_SNDBUF
+        private const val STREAM_BUFFER_SIZE = 1024 * 1024     // 1 MB download/upload stream buffer
+        private const val UPLOAD_BLOCK_SIZE = 512 * 1024       // 512 KB block scanner buffer
+        private const val IPTOS_THROUGHPUT = 0x08
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -89,6 +93,7 @@ class LocalWebServer(
             try {
                 val ss = ServerSocket().apply {
                     reuseAddress = true
+                    receiveBufferSize = SOCKET_BUFFER_SIZE
                     bind(InetSocketAddress(port))
                 }
                 serverSocket = ss
@@ -150,9 +155,16 @@ class LocalWebServer(
     private suspend fun handleClient(socket: Socket) {
         _state.update { it.copy(connectedClients = it.connectedClients + 1) }
         try {
-            socket.soTimeout = 30_000
-            val input = BufferedInputStream(socket.getInputStream(), 65536)
-            val output = BufferedOutputStream(socket.getOutputStream(), 65536)
+            socket.soTimeout = 60_000
+            socket.tcpNoDelay = true
+            socket.receiveBufferSize = SOCKET_BUFFER_SIZE
+            socket.sendBufferSize = SOCKET_BUFFER_SIZE
+            try {
+                socket.trafficClass = IPTOS_THROUGHPUT
+            } catch (_: Exception) {
+            }
+            val input = BufferedInputStream(socket.getInputStream(), STREAM_BUFFER_SIZE)
+            val output = BufferedOutputStream(socket.getOutputStream(), STREAM_BUFFER_SIZE)
 
             val requestLine = readLineAscii(input) ?: return
             val parts = requestLine.split(" ")
@@ -257,7 +269,7 @@ class LocalWebServer(
         val startMs = System.currentTimeMillis()
         RandomAccessFile(file, "r").use { raf ->
             raf.seek(start)
-            val buffer = ByteArray(65536)
+            val buffer = ByteArray(STREAM_BUFFER_SIZE)
             var remaining = contentLength
             while (remaining > 0L) {
                 val read = raf.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
@@ -269,19 +281,25 @@ class LocalWebServer(
         output.flush()
 
         val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+        val fileName = item.effectiveTransferName
+        val filePath = file.absolutePath
+        val categoryName = item.category.name
+        val speed = (contentLength / elapsedSec).toLong()
         _state.update { it.copy(downloadedCount = it.downloadedCount + 1) }
-        historyRepository.recordTransfer(
-            TransferHistoryEntity(
-                fileName = item.effectiveTransferName,
-                filePath = file.absolutePath,
-                fileSizeBytes = totalLength,
-                category = item.category.name,
-                direction = "SENT",
-                speedBytesPerSec = (contentLength / elapsedSec).toLong(),
-                peerName = "Web Browser",
-                status = "COMPLETED"
+        scope.launch {
+            historyRepository.recordTransfer(
+                TransferHistoryEntity(
+                    fileName = fileName,
+                    filePath = filePath,
+                    fileSizeBytes = totalLength,
+                    category = categoryName,
+                    direction = "SENT",
+                    speedBytesPerSec = speed,
+                    peerName = "Web Browser",
+                    status = "COMPLETED"
+                )
             )
-        )
+        }
     }
 
     private suspend fun handleMultipartUpload(
@@ -294,31 +312,12 @@ class LocalWebServer(
         val boundary = "--" + boundaryMatch.groupValues[1].trim('"')
         val boundaryBytes = ("\r\n$boundary").toByteArray(Charsets.ISO_8859_1)
 
-        var remaining = contentLength
+        val reader = BufferedMultipartReader(input, contentLength, UPLOAD_BLOCK_SIZE + boundaryBytes.size)
         var uploadedFiles = 0
 
-        // Bounded stream reader
-        val limitedInput = object : InputStream() {
-            override fun read(): Int {
-                if (remaining <= 0L) return -1
-                val b = input.read()
-                if (b != -1) remaining--
-                return b
-            }
-
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (remaining <= 0L) return -1
-                val toRead = minOf(len.toLong(), remaining).toInt()
-                val n = input.read(b, off, toRead)
-                if (n > 0) remaining -= n
-                return n
-            }
-        }
-
-        val buffered = BufferedInputStream(limitedInput, 65536)
         // Skip preamble to first boundary
         while (true) {
-            val line = readLineAscii(buffered) ?: return uploadedFiles
+            val line = reader.readLineAscii() ?: return uploadedFiles
             if (line.startsWith(boundary)) {
                 if (line.endsWith("--")) return uploadedFiles
                 break
@@ -328,7 +327,7 @@ class LocalWebServer(
         while (true) {
             var fileName: String? = null
             while (true) {
-                val hLine = readLineAscii(buffered) ?: return uploadedFiles
+                val hLine = reader.readLineAscii() ?: return uploadedFiles
                 if (hLine.isEmpty()) break
                 if (hLine.lowercase().startsWith("content-disposition")) {
                     val fnMatch = Regex("filename=\"([^\"]+)\"").find(hLine)
@@ -353,65 +352,176 @@ class LocalWebServer(
             }
 
             val startMs = System.currentTimeMillis()
-            val outStream: OutputStream? = destFile?.let { BufferedOutputStream(FileOutputStream(it), 65536) }
-            val tailWindow = ByteArray(boundaryBytes.size)
-            var tailLen = 0
-            var writtenBytes = 0L
-            var foundBoundary = false
-
-            try {
-                while (true) {
-                    val b = buffered.read()
-                    if (b == -1) break
-                    if (tailLen < tailWindow.size) {
-                        tailWindow[tailLen++] = b.toByte()
-                    } else {
-                        outStream?.write(tailWindow[0].toInt())
-                        writtenBytes++
-                        System.arraycopy(tailWindow, 1, tailWindow, 0, tailWindow.size - 1)
-                        tailWindow[tailWindow.size - 1] = b.toByte()
-                    }
-                    if (tailLen == tailWindow.size && tailWindow.contentEquals(boundaryBytes)) {
-                        foundBoundary = true
-                        break
-                    }
-                }
-                if (!foundBoundary && tailLen > 0) {
-                    outStream?.write(tailWindow, 0, tailLen)
-                    writtenBytes += tailLen
-                }
+            val outStream: OutputStream? = destFile?.let { BufferedOutputStream(FileOutputStream(it), STREAM_BUFFER_SIZE) }
+            val result = try {
+                reader.streamUntilBoundary(boundaryBytes, outStream)
             } finally {
                 outStream?.flush()
                 outStream?.close()
             }
+            val foundBoundary = result.first
+            val writtenBytes = result.second
 
             if (destFile != null && destFile.exists() && writtenBytes > 0L) {
                 uploadedFiles++
                 val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
-                MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), null, null)
+                val speed = (writtenBytes / elapsedSec).toLong()
+                val destPath = destFile.absolutePath
+                val destName = destFile.name
+                val destLen = destFile.length()
                 _state.update { it.copy(uploadedCount = it.uploadedCount + 1) }
-                historyRepository.recordTransfer(
-                    TransferHistoryEntity(
-                        fileName = destFile.name,
-                        filePath = destFile.absolutePath,
-                        fileSizeBytes = destFile.length(),
-                        category = "OTHER",
-                        direction = "RECEIVED",
-                        speedBytesPerSec = (writtenBytes / elapsedSec).toLong(),
-                        peerName = "Web Upload",
-                        status = "COMPLETED"
+                scope.launch {
+                    MediaScannerConnection.scanFile(context, arrayOf(destPath), null, null)
+                    historyRepository.recordTransfer(
+                        TransferHistoryEntity(
+                            fileName = destName,
+                            filePath = destPath,
+                            fileSizeBytes = destLen,
+                            category = "OTHER",
+                            direction = "RECEIVED",
+                            speedBytesPerSec = speed,
+                            peerName = "Web Upload",
+                            status = "COMPLETED"
+                        )
                     )
-                )
+                }
             } else {
                 destFile?.delete()
             }
 
             if (!foundBoundary) break
             // Read trailing "--" or "\r\n" after boundary
-            val endMarker = readLineAscii(buffered) ?: break
+            val endMarker = reader.readLineAscii() ?: break
             if (endMarker.startsWith("--")) break
         }
         return uploadedFiles
+    }
+
+    /**
+     * High-throughput block-based streaming reader for HTTP multipart uploads.
+     * Scans 512 KB chunks in memory and writes bulk slices in single calls instead of byte-by-byte.
+     */
+    private class BufferedMultipartReader(
+        private val source: InputStream,
+        private var remainingFromSource: Long,
+        bufferSize: Int
+    ) {
+        private val buf = ByteArray(bufferSize.coerceAtLeast(64 * 1024))
+        private var pos = 0
+        private var limit = 0
+
+        private fun refill(): Int {
+            if (pos > 0 && pos < limit) {
+                System.arraycopy(buf, pos, buf, 0, limit - pos)
+                limit -= pos
+                pos = 0
+            } else if (pos >= limit) {
+                pos = 0
+                limit = 0
+            }
+            val space = buf.size - limit
+            if (space <= 0 || remainingFromSource <= 0L) return 0
+            val toRead = minOf(space.toLong(), remainingFromSource).toInt()
+            val n = source.read(buf, limit, toRead)
+            if (n > 0) {
+                limit += n
+                remainingFromSource -= n
+            }
+            return n
+        }
+
+        fun readLineAscii(): String? {
+            val baos = ByteArrayOutputStream()
+            while (true) {
+                if (pos >= limit) {
+                    val n = refill()
+                    if (n <= 0) {
+                        return if (baos.size() == 0) null else baos.toString("ISO-8859-1")
+                    }
+                }
+                var idx = pos
+                while (idx < limit && buf[idx] != '\n'.code.toByte()) {
+                    idx++
+                }
+                if (idx < limit) {
+                    val end = if (idx > pos && buf[idx - 1] == '\r'.code.toByte()) idx - 1 else idx
+                    baos.write(buf, pos, end - pos)
+                    pos = idx + 1
+                    val raw = baos.toByteArray()
+                    val cleanLen = if (raw.isNotEmpty() && raw[raw.size - 1] == '\r'.code.toByte()) raw.size - 1 else raw.size
+                    return String(raw, 0, cleanLen, Charsets.ISO_8859_1)
+                } else {
+                    baos.write(buf, pos, limit - pos)
+                    pos = limit
+                }
+            }
+        }
+
+        fun streamUntilBoundary(boundary: ByteArray, out: OutputStream?): Pair<Boolean, Long> {
+            val bLen = boundary.size
+            val firstByte = boundary[0]
+            var written = 0L
+
+            while (true) {
+                val available = limit - pos
+                if (available < bLen) {
+                    val n = refill()
+                    val newAvail = limit - pos
+                    if (n <= 0 && newAvail < bLen) {
+                        if (newAvail > 0) {
+                            out?.write(buf, pos, newAvail)
+                            written += newAvail
+                            pos = limit
+                        }
+                        return false to written
+                    }
+                    if (newAvail < bLen) continue
+                }
+
+                val matchIdx = indexOfSequence(buf, pos, limit, boundary, firstByte)
+                if (matchIdx >= 0) {
+                    val safeLen = matchIdx - pos
+                    if (safeLen > 0) {
+                        out?.write(buf, pos, safeLen)
+                        written += safeLen
+                    }
+                    pos = matchIdx + bLen
+                    return true to written
+                } else {
+                    // Leave (bLen - 1) trailing bytes so a boundary split across refills is still matched
+                    val flushLen = (limit - pos) - (bLen - 1)
+                    if (flushLen > 0) {
+                        out?.write(buf, pos, flushLen)
+                        written += flushLen
+                        pos += flushLen
+                    }
+                }
+            }
+        }
+
+        private fun indexOfSequence(
+            haystack: ByteArray,
+            start: Int,
+            end: Int,
+            needle: ByteArray,
+            firstByte: Byte
+        ): Int {
+            val maxStart = end - needle.size
+            var i = start
+            outer@ while (i <= maxStart) {
+                if (haystack[i] == firstByte) {
+                    for (j in 1 until needle.size) {
+                        if (haystack[i + j] != needle[j]) {
+                            i++
+                            continue@outer
+                        }
+                    }
+                    return i
+                }
+                i++
+            }
+            return -1
+        }
     }
 
     private fun buildPcDashboardHtml(): String {

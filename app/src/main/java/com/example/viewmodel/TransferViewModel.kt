@@ -107,6 +107,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             val port = SocketTransferEngine.DEFAULT_PORT
             val effective5Ghz = prefer5Ghz && app.wifiDirectManager.is5GhzSupported()
 
+            app.wifiDirectManager.acquireHighPerfLocks()
+
             // Start TCP Socket Server & local HTTP Server in parallel immediately on Dispatchers.IO
             // so both ports are already open and accepting before the QR renders.
             val tcpReadyJob = launch(Dispatchers.IO) {
@@ -119,6 +121,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         TransferForegroundService.updateNotification(app, title, detail, pct)
                     },
                     onFinished = {
+                        app.wifiDirectManager.releaseHighPerfLocks()
                         TransferForegroundService.stopService(app)
                     }
                 )
@@ -217,6 +220,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             )
             delay(300L)
 
+            app.wifiDirectManager.acquireHighPerfLocks()
             app.socketTransferEngine.startReceiverClient(
                 payload = payload,
                 deviceName = deviceName,
@@ -225,6 +229,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     TransferForegroundService.updateNotification(app, title, detail, pct)
                 },
                 onFinished = {
+                    app.wifiDirectManager.releaseHighPerfLocks()
                     app.wifiDirectManager.disconnectFromSenderNetwork()
                     TransferForegroundService.stopService(app)
                 }
@@ -302,6 +307,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 app.wifiDirectManager.getLocalIpv4Address() ?: "192.168.43.1"
             }
 
+            app.wifiDirectManager.acquireHighPerfLocks()
             app.localWebServer.start(
                 mode = mode,
                 ipAddress = ip,
@@ -327,6 +333,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     fun stopWebPortal() {
         app.localWebServer.stop()
         if (sessionState.value.phase == ConnectionPhase.IDLE) {
+            app.wifiDirectManager.releaseHighPerfLocks()
             TransferForegroundService.stopService(app)
         }
     }
@@ -335,6 +342,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _isStartingShareHotspot.value = true
             try {
+                app.wifiDirectManager.acquireHighPerfLocks()
                 val prefs = app.preferencesStore.preferencesFlow.first()
                 val downloadDir = withContext(Dispatchers.IO) {
                     app.preferencesStore.resolveWritableDownloadDir(prefs.downloadDirectoryPath)
