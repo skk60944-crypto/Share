@@ -223,7 +223,9 @@ data class TransferSessionState(
     val isMinimized: Boolean = false,
     val isConnected: Boolean = false,
     val unreadReceivedCount: Int = 0,
-    val rocketStep: RocketConnectionStep = RocketConnectionStep.OPENING_WIFI
+    val rocketStep: RocketConnectionStep = RocketConnectionStep.OPENING_WIFI,
+    val linkInfo: String = "",
+    val parallelStreams: Int = 1
 ) {
     val sentFiles: List<FileTransferProgress>
         get() = files.filter { it.direction == TransferDirection.SENT }

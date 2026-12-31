@@ -34,10 +34,10 @@ object FormatUtils {
     fun formatMbps(bytesPerSec: Long): String {
         if (bytesPerSec <= 0L) return "0 Mbps"
         val mbps = (bytesPerSec * 8.0) / 1_000_000.0
-        return if (mbps >= 10.0) {
-            String.format(Locale.US, "%.0f Mbps", mbps)
-        } else {
-            String.format(Locale.US, "%.1f Mbps", mbps)
+        return when {
+            mbps >= 1000.0 -> String.format(Locale.US, "%.2f Gbps", mbps / 1000.0)
+            mbps >= 10.0 -> String.format(Locale.US, "%.0f Mbps", mbps)
+            else -> String.format(Locale.US, "%.1f Mbps", mbps)
         }
     }
 

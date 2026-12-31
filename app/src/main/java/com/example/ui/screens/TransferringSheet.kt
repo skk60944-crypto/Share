@@ -205,6 +205,30 @@ fun TransferringSheet(
                 }
             }
 
+            // Real OS hardware link diagnostics (band + PHY link rate + parallel TCP streams)
+            if (sessionState.linkInfo.isNotBlank() || sessionState.parallelStreams > 1) {
+                val streamsLabel = if (sessionState.parallelStreams > 1) {
+                    " • ${sessionState.parallelStreams}× TCP"
+                } else {
+                    ""
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                        .padding(horizontal = 18.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "${sessionState.linkInfo.ifBlank { "Wi-Fi Direct" }}$streamsLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             // Tabs: RECEIVED (with red count badge) & SENT
             TabRow(
                 selectedTabIndex = selectedTab,

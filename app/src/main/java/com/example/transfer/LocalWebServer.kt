@@ -47,9 +47,9 @@ class LocalWebServer(
 ) {
     companion object {
         const val DEFAULT_HTTP_PORT = 8080
-        private const val SOCKET_BUFFER_SIZE = 2 * 1024 * 1024 // 2 MB SO_RCVBUF / SO_SNDBUF
-        private const val STREAM_BUFFER_SIZE = 1024 * 1024     // 1 MB download/upload stream buffer
-        private const val UPLOAD_BLOCK_SIZE = 512 * 1024       // 512 KB block scanner buffer
+        private const val SOCKET_BUFFER_SIZE = 4 * 1024 * 1024 // 4 MB SO_RCVBUF / SO_SNDBUF
+        private const val STREAM_BUFFER_SIZE = 2 * 1024 * 1024 // 2 MB download/upload stream buffer
+        private const val UPLOAD_BLOCK_SIZE = 1024 * 1024      // 1 MB block scanner buffer
         private const val IPTOS_THROUGHPUT = 0x08
     }
 

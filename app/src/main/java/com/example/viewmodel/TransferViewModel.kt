@@ -43,9 +43,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private val app = application as FlashShareApp
 
     companion object {
-        private const val STAGE1_P2P_TIMEOUT_MS = 2_200L
-        private const val STAGE2_HOTSPOT_TIMEOUT_MS = 800L
-        private const val HARD_HOST_TIMEOUT_MS = 3_000L
+        private const val STAGE1_P2P_TIMEOUT_MS = 3_800L
+        private const val STAGE2_HOTSPOT_TIMEOUT_MS = 1_200L
+        private const val HARD_HOST_TIMEOUT_MS = 5_000L
         private const val QR_COLOR_5G = 0xFF00894D.toInt()
     }
 
@@ -179,8 +179,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 foregroundColor = qrColor
             )
 
+            val linkInfo = app.wifiDirectManager.getActiveLinkInfo(finalPayload.mode, finalPayload.is5Ghz)
             app.localWebServer.updateDisplayedHostIp(finalPayload.hostIp)
-            app.socketTransferEngine.publishSenderQrPayload(finalPayload)
+            app.socketTransferEngine.publishSenderQrPayload(finalPayload, linkInfo)
         }
     }
 
@@ -221,6 +222,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             delay(300L)
 
             app.wifiDirectManager.acquireHighPerfLocks()
+            val receiverLinkInfo = app.wifiDirectManager.getActiveLinkInfo(payload.mode, payload.is5Ghz)
+            app.socketTransferEngine.updateLinkInfo(receiverLinkInfo)
             app.socketTransferEngine.startReceiverClient(
                 payload = payload,
                 deviceName = deviceName,

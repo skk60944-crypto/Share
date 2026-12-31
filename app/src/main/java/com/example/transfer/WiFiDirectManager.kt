@@ -34,12 +34,12 @@ class WiFiDirectManager(private val context: Context) {
 
     companion object {
         private const val P2P_REMOVE_TIMEOUT_MS = 350L
-        private const val P2P_CREATE_TIMEOUT_MS = 1_100L
-        private const val P2P_GROUP_POLL_ATTEMPTS = 6
-        private const val P2P_GROUP_POLL_INTERVAL_MS = 300L
-        private const val STAGE1_P2P_BUDGET_MS = 2_200L
-        private const val STAGE2_HOTSPOT_BUDGET_MS = 800L
-        private const val TOTAL_HOST_TIMEOUT_MS = 3_000L
+        private const val P2P_CREATE_TIMEOUT_MS = 2_600L
+        private const val P2P_GROUP_POLL_ATTEMPTS = 7
+        private const val P2P_GROUP_POLL_INTERVAL_MS = 250L
+        private const val STAGE1_P2P_BUDGET_MS = 3_800L
+        private const val STAGE2_HOTSPOT_BUDGET_MS = 1_200L
+        private const val TOTAL_HOST_TIMEOUT_MS = 5_000L
     }
 
     private val wifiManager =
@@ -254,6 +254,11 @@ class WiFiDirectManager(private val context: Context) {
             val networkName = group?.networkName?.trim('"')
             val passphrase = group?.passphrase
             if (!networkName.isNullOrBlank() && !passphrase.isNullOrBlank()) {
+                val actual5Ghz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && group.frequency > 0) {
+                    group.frequency >= 5000
+                } else {
+                    effective5Ghz
+                }
                 val ip = getHotspotOrLanIpv4Address("192.168.49.1")
                 return@withContext QrConnectionPayload(
                     ssid = networkName,
@@ -262,7 +267,7 @@ class WiFiDirectManager(private val context: Context) {
                     port = port,
                     deviceName = getDeviceName(),
                     mode = "P2P",
-                    is5Ghz = effective5Ghz
+                    is5Ghz = actual5Ghz
                 )
             }
             if (attempt < P2P_GROUP_POLL_ATTEMPTS - 1) {
@@ -298,9 +303,49 @@ class WiFiDirectManager(private val context: Context) {
         manager: WifiP2pManager,
         channel: WifiP2pManager.Channel,
         prefer5Ghz: Boolean
+    ): Boolean {
+        val want5Ghz = prefer5Ghz && is5GhzSupported()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val primaryOk = createP2pGroupWithBand(
+                manager = manager,
+                channel = channel,
+                band = if (want5Ghz) WifiP2pConfig.GROUP_OWNER_BAND_5GHZ else WifiP2pConfig.GROUP_OWNER_BAND_2GHZ,
+                bandLabel = if (want5Ghz) "5G" else "2G"
+            )
+            if (primaryOk) return true
+            // Some OEMs reject custom DIRECT-xx names on 5GHz; retry with plain system-managed P2P group
+            if (want5Ghz) {
+                val fallback2gOk = createP2pGroupWithBand(
+                    manager = manager,
+                    channel = channel,
+                    band = WifiP2pConfig.GROUP_OWNER_BAND_2GHZ,
+                    bandLabel = "2G"
+                )
+                if (fallback2gOk) return true
+            }
+        }
+        return createP2pGroupDefault(manager, channel)
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun createP2pGroupWithBand(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        band: Int,
+        bandLabel: String
     ): Boolean = suspendCancellableCoroutine { cont ->
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            cont.resume(false)
+            return@suspendCancellableCoroutine
+        }
         try {
-            val actionListener = object : WifiP2pManager.ActionListener {
+            val suffix = (1000..9999).random()
+            val config = WifiP2pConfig.Builder()
+                .setNetworkName("DIRECT-FS-$bandLabel-$suffix")
+                .setPassphrase("FS${(100000..999999).random()}")
+                .setGroupOperatingBand(band)
+                .build()
+            manager.createGroup(channel, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     if (cont.isActive) cont.resume(true)
                 }
@@ -308,29 +353,27 @@ class WiFiDirectManager(private val context: Context) {
                 override fun onFailure(reason: Int) {
                     if (cont.isActive) cont.resume(false)
                 }
-            }
+            })
+        } catch (_: Exception) {
+            if (cont.isActive) cont.resume(false)
+        }
+    }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val band = if (prefer5Ghz && is5GhzSupported()) {
-                    WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
-                } else {
-                    WifiP2pConfig.GROUP_OWNER_BAND_2GHZ
+    @SuppressLint("MissingPermission")
+    private suspend fun createP2pGroupDefault(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        try {
+            manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(true)
                 }
-                val bandLabel = if (prefer5Ghz && is5GhzSupported()) "5G" else "2G"
-                val suffix = (1000..9999).random()
-                val config = WifiP2pConfig.Builder()
-                    .setNetworkName("DIRECT-FS-$bandLabel-$suffix")
-                    .setPassphrase("FS${(100000..999999).random()}")
-                    .setGroupOperatingBand(band)
-                    .build()
-                manager.createGroup(channel, config, actionListener)
-            } else {
-                manager.createGroup(channel, actionListener)
-            }
-        } catch (_: SecurityException) {
-            if (cont.isActive) cont.resume(false)
-        } catch (_: IllegalStateException) {
-            if (cont.isActive) cont.resume(false)
+
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(false)
+                }
+            })
         } catch (_: Exception) {
             if (cont.isActive) cont.resume(false)
         }
@@ -578,6 +621,40 @@ class WiFiDirectManager(private val context: Context) {
             getLocalIpv4Address() ?: defaultIp
         } catch (_: Exception) {
             defaultIp
+        }
+    }
+
+    /**
+     * Returns real OS-reported Wi-Fi link diagnostics (band + PHY link rate in Mbps)
+     * so the UI reflects actual hardware limits instead of guesses.
+     */
+    @Suppress("DEPRECATION")
+    fun getActiveLinkInfo(mode: String?, is5GhzHint: Boolean): String {
+        val modeLabel = when (mode?.uppercase()) {
+            "P2P" -> "Wi-Fi Direct"
+            "HOTSPOT" -> "Hotspot"
+            "LAN" -> "Local Wi-Fi"
+            else -> "Wi-Fi"
+        }
+        return try {
+            val info = wifiManager.connectionInfo
+            val linkMbps = info?.linkSpeed ?: -1
+            val freqMhz = info?.frequency ?: -1
+            val bandLabel = when {
+                freqMhz >= 5925 -> "6 GHz"
+                freqMhz >= 5000 -> "5 GHz"
+                freqMhz in 2400..2500 -> "2.4 GHz"
+                is5GhzHint -> "5 GHz"
+                else -> "2.4 GHz"
+            }
+            if (linkMbps > 0) {
+                "$bandLabel $modeLabel • $linkMbps Mbps link"
+            } else {
+                "$bandLabel $modeLabel"
+            }
+        } catch (_: Exception) {
+            val bandLabel = if (is5GhzHint) "5 GHz" else "2.4 GHz"
+            "$bandLabel $modeLabel"
         }
     }
 }
